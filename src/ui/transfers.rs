@@ -38,7 +38,7 @@ fn waiting_spinner(ui: &mut Ui, color: Color32) {
         })
         .collect();
     ui.painter()
-        .add(egui::Shape::line(points, Stroke::new(1.5, color)));
+        .add(egui::Shape::line(points, Stroke::new(1.5_f32, color)));
 }
 
 enum Action {

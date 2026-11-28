@@ -5,9 +5,10 @@ use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs,
     io::Write,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicIsize},
@@ -88,7 +89,15 @@ pub struct Settings {
     pub notifications: bool,
     /// Look for a newer version on GitHub once a day.
     pub check_updates: bool,
+    /// Drop connections and discovery packets that are not from a local
+    /// or virtual-LAN address. Public addresses need this switched off.
+    #[serde(default = "default_true")]
+    pub lan_only: bool,
     pub trusted: Vec<TrustedDevice>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -106,6 +115,7 @@ impl Default for Settings {
             launch_at_login: false,
             notifications: true,
             check_updates: true,
+            lan_only: true,
             trusted: vec![],
         }
     }
@@ -201,9 +211,17 @@ pub fn from_hex(text: &str) -> Option<Vec<u8>> {
 
 /// Short, human-comparable form of a device ID, e.g. "7F3A 91C2 D04B".
 pub fn fingerprint(id: &str) -> String {
-    let digest = Sha256::digest(id.as_bytes());
-    let hex = to_hex(&digest[..6]).to_uppercase();
-    format!("{} {} {}", &hex[0..4], &hex[4..8], &hex[8..12])
+    // Hash the raw public key, not its hex spelling, and show 8 bytes.
+    // 48 bits was short enough to grind; 64 bits is what a person can still
+    // compare on two screens.
+    let raw = from_hex(id.trim()).unwrap_or_else(|| id.as_bytes().to_vec());
+    let digest = Sha256::digest(&raw);
+    let hex = to_hex(&digest[..8]).to_uppercase();
+    hex.as_bytes()
+        .chunks(4)
+        .map(|c| std::str::from_utf8(c).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn config_dir() -> PathBuf {
@@ -231,6 +249,13 @@ fn write_atomic(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
     file.write_all(data).map_err(|e| e.to_string())?;
     file.as_file().sync_all().map_err(|e| e.to_string())?;
     file.persist(path).map_err(|e| e.to_string())?;
+    // The device private key lives in this file. Keep it owner-readable
+    // even if the process umask is loose. OS keychains are a larger change.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
     Ok(())
 }
 
@@ -507,6 +532,8 @@ pub struct Request {
     pub total: u64,
     pub created: Instant,
     pub decision: SyncSender<Answer>,
+    /// Set when the request is a text message rather than files.
+    pub text: Option<String>,
 }
 
 /// A text message waiting to be read.
@@ -567,7 +594,9 @@ pub struct Shared {
     /// Discovery socket, used to probe an address typed in by the user.
     pub beacon: Mutex<Option<std::net::UdpSocket>>,
     /// Addresses typed in by the user that are probed with the broadcasts.
-    pub manual: Mutex<Vec<std::net::IpAddr>>,
+    pub manual: Mutex<Vec<IpAddr>>,
+    /// Device id proved by a handshake to a manually entered address.
+    pub pinned: Mutex<HashMap<IpAddr, String>>,
     /// Native window handle (Win32 HWND), 0 when unknown. See [`Shared::show`].
     pub window: AtomicIsize,
     /// False while the window is hidden in the menu bar / tray.
@@ -599,6 +628,7 @@ impl Shared {
             ready: AtomicBool::new(false),
             beacon: Mutex::new(None),
             manual: Mutex::new(vec![]),
+            pinned: Mutex::new(HashMap::new()),
             window: AtomicIsize::new(0),
             visible: AtomicBool::new(true),
             focused: AtomicBool::new(true),
@@ -607,6 +637,24 @@ impl Shared {
     }
     pub fn id(&self) -> String {
         self.identity.id()
+    }
+    /// Remember which device answered at this address, so the next send to a
+    /// typed-in IP is refused if a different key is sitting there.
+    pub fn pin_address(&self, ip: IpAddr, id: &str) {
+        self.pinned.lock().unwrap().insert(ip, id.to_owned());
+        self.wake();
+    }
+    pub fn unpin_address(&self, ip: IpAddr) {
+        self.pinned.lock().unwrap().remove(&ip);
+        self.wake();
+    }
+    pub fn pinned_id(&self, ip: IpAddr) -> String {
+        self.pinned
+            .lock()
+            .unwrap()
+            .get(&ip)
+            .cloned()
+            .unwrap_or_default()
     }
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn me(&self) -> std::sync::Weak<Shared> {
@@ -827,6 +875,8 @@ pub fn trim_memory() {
 /// Record that the UI just rendered a frame so working-set pages faulted in
 /// by `SwapBuffers` during interactive mouse/keyboard input are reclaimed
 /// once the interface settles back to idle.
+#[allow(dead_code)] // kept so the Windows trimmer can be wired back without
+// resurrecting the per-frame working-set flush.
 pub fn note_ui_frame() {
     #[cfg(all(windows, not(test)))]
     win32::note_ui_frame();

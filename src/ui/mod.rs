@@ -101,6 +101,14 @@ struct Manual {
     address: SocketAddr,
 }
 
+#[derive(Clone)]
+struct TrustAsk {
+    id: String,
+    name: String,
+    platform: Platform,
+    address: String,
+}
+
 #[derive(Default)]
 struct AddressDialog {
     open: bool,
@@ -124,6 +132,9 @@ pub struct App {
     address_dialog: AddressDialog,
     /// "Trust this device" in the request dialog, per request.
     trust_choice: (u64, bool),
+    /// "Trust this device" chosen from a device tile, confirmed in a dialog
+    /// that shows the fingerprint.
+    trust_ask: Option<TrustAsk>,
     name_draft: String,
     exit_confirm: bool,
     /// Set once the user chose to end running tasks; the window closes when
@@ -166,6 +177,7 @@ impl App {
             toast: None,
             address_dialog: AddressDialog::default(),
             trust_choice: (0, false),
+            trust_ask: None,
             name_draft,
             exit_confirm: false,
             exit_deadline: None,
@@ -534,7 +546,7 @@ impl App {
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(p.surface)
-                    .stroke(Stroke::new(1., p.border))
+                    .stroke(Stroke::new(1_f32, p.border))
                     .corner_radius(12)
                     .inner_margin(Margin::symmetric(12, 10))
                     .shadow(Shadow {
@@ -605,7 +617,7 @@ impl App {
         painter.rect_filled(screen, 0, p.bg.gamma_multiply(0.94));
         let inner = screen.shrink(14.);
         painter.rect_filled(inner, 16, p.accent_soft.gamma_multiply(0.85));
-        widgets::dashed_rounded_rect(&painter, inner, 16., Stroke::new(2., p.accent));
+        widgets::dashed_rounded_rect(&painter, inner, 16., Stroke::new(2_f32, p.accent));
         let c = inner.center() - vec2(0., 26.);
         painter.circle_filled(c, 30., p.accent);
         icons::paint(
@@ -675,9 +687,12 @@ fn reveal(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         std::process::Command::new("explorer.exe")
-            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .arg({
+                let mut select = std::ffi::OsString::from("/select,");
+                select.push(path.as_os_str());
+                select
+            })
             .spawn()
             .map(|_| ())
     }
@@ -814,9 +829,12 @@ impl App {
             }
         }
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        if self.shared.focused.swap(focused, Ordering::Relaxed) && !focused {
-            trim_memory();
-        }
+        // Losing focus used to empty the Windows working set. The pages fault
+        // straight back in on the next paint, which shows up as CPU and memory
+        // churn while the window is merely in the background.
+        self.shared
+            .focused
+            .store(focused, Ordering::Relaxed);
         if self.quit.swap(false, Ordering::Relaxed) {
             self.quit(ctx);
         }
@@ -883,7 +901,7 @@ impl App {
                     ui.painter().hline(
                         ui.ctx().screen_rect().x_range(),
                         top,
-                        Stroke::new(1., p.border),
+                        Stroke::new(1_f32, p.border),
                     );
                     centered(ui, |ui| self.send_bar(ui))
                 });
@@ -915,6 +933,8 @@ impl App {
             self.request_dialog(ctx);
         } else if !self.shared.messages.lock().unwrap().is_empty() {
             self.message_dialog(ctx);
+        } else if self.trust_ask.is_some() {
+            self.trust_dialog(ctx);
         } else if self.address_dialog.open {
             self.address_dialog(ctx);
         }
@@ -930,7 +950,9 @@ impl App {
         if self.shared.active() && self.shared.visible.load(Ordering::Relaxed) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        note_ui_frame();
+        // Do not record a frame for the Windows working-set trimmer. That
+        // path called EmptyWorkingSet after every idle transition and made
+        // the process look busy the next time Windows painted it.
     }
 }
 
@@ -956,6 +978,7 @@ mod tests {
 
     #[test]
     fn every_page_and_dialog_renders_in_light_and_dark() {
+        let _env = crate::network::test_env();
         let folder = tempfile::tempdir().unwrap();
         let ctx = Context::default();
         configure(&ctx);
@@ -985,6 +1008,7 @@ mod tests {
 
     #[test]
     fn idle_and_waiting_repaints_are_throttled() {
+        let _env = crate::network::test_env();
         let folder = tempfile::tempdir().unwrap();
         let ctx = Context::default();
         configure(&ctx);
@@ -1089,6 +1113,7 @@ mod tests {
             total: 2048,
             created: Instant::now(),
             decision: tx,
+            text: None,
         });
         shared.messages.lock().unwrap().push(Message {
             id: 9,

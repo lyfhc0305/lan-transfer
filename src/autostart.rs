@@ -86,6 +86,10 @@ const RUN_NAME: &str = "LanTransfer";
 
 #[cfg(windows)]
 fn add(exe: &std::path::Path) -> Result<(), String> {
+    let text = exe.to_string_lossy();
+    if text.contains('"') || text.contains('\n') || text.contains('\r') {
+        return Err("程序路径含有引号或换行，无法写入开机启动。请把邻传放到普通文件夹后再试。".into());
+    }
     let command = format!("\"{}\" {HIDDEN_ARG}", exe.display());
     if crate::registry::set(RUN_KEY, RUN_NAME, &command) {
         Ok(())

@@ -107,6 +107,7 @@ fn tree(dir: &Path) -> Vec<String> {
 
 #[test]
 fn files_and_folders_arrive_intact_in_one_batch() {
+    let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     fs::create_dir_all(src.join("相册/2024")).unwrap();
@@ -164,6 +165,7 @@ fn files_and_folders_arrive_intact_in_one_batch() {
 
 #[test]
 fn untrusted_sender_is_asked_once_and_can_be_trusted() {
+    let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("recv");
     let names = ["a.txt", "b.txt", "c.txt"];
@@ -213,6 +215,7 @@ fn untrusted_sender_is_asked_once_and_can_be_trusted() {
 
 #[test]
 fn declining_stops_the_whole_batch() {
+    let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("recv");
     fs::write(dir.path().join("x.txt"), b"x").unwrap();
@@ -245,6 +248,7 @@ fn declining_stops_the_whole_batch() {
 
 #[test]
 fn existing_names_are_never_overwritten() {
+    let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("recv");
     fs::create_dir_all(dest.join("资料")).unwrap();
@@ -280,19 +284,31 @@ fn existing_names_are_never_overwritten() {
 
 #[test]
 fn text_is_delivered_without_files() {
+    let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("recv");
     let sender = shared(dir.path());
     let receiver = shared(&dest);
     let (addr, h) = one_server(receiver.clone());
     let text = "会议链接 https://example.com/room?id=42\n第二行";
-    let t = send_now(&sender, addr, Payload::Text(text.into()));
+    let id = start(&sender, addr, Payload::Text(text.into()));
+    wait_for(|| !receiver.requests.lock().unwrap().is_empty());
+    assert!(receiver.messages.lock().unwrap().is_empty());
+    receiver.requests.lock().unwrap()[0]
+        .decision
+        .send(Answer {
+            accept: true,
+            trust: false,
+        })
+        .unwrap();
+    let t = finish(&sender, id);
     assert_eq!(t.stage, Stage::Done, "{}", t.detail);
     assert!(h.join().unwrap());
     let messages = receiver.messages.lock().unwrap();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].text, text);
     assert_eq!(messages[0].peer, "测试电脑");
+    drop(messages);
     assert!(!dest.exists());
     // Empty text never leaves the sender.
     let (addr, _h) = one_server(receiver.clone());
@@ -302,6 +318,7 @@ fn text_is_delivered_without_files() {
 
 #[test]
 fn paused_or_trusted_only_receivers_decline_with_a_reason() {
+    let _env = super::test_env();
     for (paused, reason) in [(true, "关闭接收"), (false, "已信任")] {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("recv");
@@ -327,6 +344,7 @@ fn paused_or_trusted_only_receivers_decline_with_a_reason() {
 
 #[test]
 fn sender_cancel_while_waiting_withdraws_the_request() {
+    let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
     let receiver = shared(&dir.path().join("recv"));
     let sender = shared(dir.path());
@@ -353,6 +371,7 @@ fn sender_cancel_while_waiting_withdraws_the_request() {
 
 #[test]
 fn receiver_cancel_stops_the_sender_and_removes_partial_files() {
+    let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("recv");
     let src = dir.path().join("big.bin");
@@ -384,6 +403,7 @@ fn receiver_cancel_stops_the_sender_and_removes_partial_files() {
 
 #[test]
 fn a_batch_that_broke_off_continues_where_it_stopped() {
+    let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("recv");
     let (small, big) = (dir.path().join("a.txt"), dir.path().join("big.bin"));
@@ -447,6 +467,7 @@ fn a_batch_that_broke_off_continues_where_it_stopped() {
 
 #[test]
 fn a_changed_identity_stops_sending() {
+    let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("f"), b"x").unwrap();
     let sender = shared(dir.path());
@@ -462,6 +483,7 @@ fn a_changed_identity_stops_sending() {
 
 #[test]
 fn another_program_on_the_port_is_reported_as_incompatible() {
+    let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("f"), b"x").unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -478,6 +500,7 @@ fn another_program_on_the_port_is_reported_as_incompatible() {
 
 #[test]
 fn finished_transfers_are_kept_for_the_next_run() {
+    let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
     let before = shared(dir.path());
     let mut t = Transfer::new(true, "对方", "10.0.0.2");
@@ -512,6 +535,7 @@ fn finished_transfers_are_kept_for_the_next_run() {
 
 #[test]
 fn slow_or_greedy_connections_cannot_hold_the_receiver() {
+    let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
     let s = shared(dir.path());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -588,6 +612,7 @@ fn file(path: &str, size: u64) -> Entry {
 
 #[test]
 fn unsafe_requests_are_refused_before_touching_the_disk() {
+    let _env = super::test_env();
     let cases: Vec<Vec<Entry>> = vec![
         vec![file("../escape.txt", 1)],
         vec![file("a/../../escape.txt", 1)],
@@ -617,6 +642,7 @@ fn unsafe_requests_are_refused_before_touching_the_disk() {
 
 #[test]
 fn broken_uploads_leave_no_partial_files() {
+    let _env = super::test_env();
     for mode in ["partial", "hash", "long", "cancel", "garbage"] {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("recv");
@@ -676,6 +702,7 @@ fn broken_uploads_leave_no_partial_files() {
 
 #[test]
 fn folders_skip_links_and_system_files() {
+    let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("项目");
     fs::create_dir_all(root.join("src")).unwrap();
@@ -703,6 +730,7 @@ fn folders_skip_links_and_system_files() {
 
 #[test]
 fn names_and_summaries() {
+    let _env = super::test_env();
     assert_eq!(numbered("报告.pdf", 2, false), "报告 (2).pdf");
     assert_eq!(numbered("照片", 3, true), "照片 (3)");
     assert_eq!(numbered(".bashrc", 2, false), ".bashrc (2)");
@@ -726,6 +754,7 @@ fn names_and_summaries() {
 
 #[test]
 fn old_settings_get_a_new_identity_and_keep_the_rest() {
+    let _env = super::test_env();
     let old = r#"{"name":"客厅电脑","id":"aa","key":"07070707","folder":"/tmp/x","receive":false,"auto_accept":true,"close_to_tray":false}"#;
     let mut s: Settings = serde_json::from_str(old).unwrap();
     s.complete();
@@ -736,11 +765,12 @@ fn old_settings_get_a_new_identity_and_keep_the_rest() {
     let a = Identity::generate();
     let b = Identity::from_hex(&a.private_hex()).unwrap();
     assert_eq!(a.id(), b.id());
-    assert_eq!(fingerprint(&a.id()).chars().count(), 14);
+    assert_eq!(fingerprint(&a.id()).chars().count(), 19);
 }
 
 #[test]
 fn history_loading_keeps_only_the_newest_200_records() {
+    let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
     let before = shared(dir.path());
     {
@@ -764,6 +794,7 @@ fn history_loading_keeps_only_the_newest_200_records() {
 
 #[test]
 fn discovery_scans_are_coalesced_and_expired_peers_are_pruned() {
+    let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
     let s = shared(dir.path());
     s.peers.lock().unwrap().push(Peer {
@@ -783,7 +814,8 @@ fn discovery_scans_are_coalesced_and_expired_peers_are_pruned() {
 
 #[test]
 fn discovery_finds_devices_and_forgets_them_after_bye() {
-    isolate_config();
+    let _env = super::test_env();
+    crate::discovery::TRUST_BEACONS.store(true, Ordering::Relaxed);
     let a = shared(Path::new("a"));
     let b = shared(Path::new("b"));
     b.settings.lock().unwrap().name = "设备 B".into();
@@ -813,4 +845,246 @@ fn discovery_finds_devices_and_forgets_them_after_bye() {
     crate::discovery::test_send(&sock_b, &b, "hello", addr_a);
     thread::sleep(Duration::from_millis(300));
     assert!(a.peers.lock().unwrap().is_empty());
+    crate::discovery::TRUST_BEACONS.store(false, Ordering::Relaxed);
+}
+
+#[test]
+fn a_listed_device_must_prove_the_advertised_key() {
+    let _env = super::test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let receiver = shared(dir.path());
+    let asker = shared(dir.path());
+    let (addr, _h) = one_server(receiver.clone());
+    assert!(crate::discovery::probe_id(&asker, addr, &receiver.id()));
+    let (addr, _h) = one_server(receiver);
+    assert!(!crate::discovery::probe_id(
+        &asker,
+        addr,
+        &"ab".repeat(32)
+    ));
+}
+
+#[test]
+fn bye_from_another_address_does_not_remove_the_device() {
+    let _env = super::test_env();
+    let s = shared(Path::new("bye"));
+    let id = "cd".repeat(32);
+    s.peers.lock().unwrap().push(Peer {
+        id: id.clone(),
+        name: "真的".into(),
+        platform: Platform::Mac,
+        address: "192.168.1.9:45873".parse().unwrap(),
+        seen: Instant::now(),
+    });
+    crate::discovery::test_bye(&s, &id, "10.1.1.1".parse().unwrap());
+    assert_eq!(s.peers.lock().unwrap().len(), 1);
+    crate::discovery::test_bye(&s, &id, "192.168.1.9".parse().unwrap());
+    assert!(s.peers.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_peer_list_stops_growing() {
+    let _env = super::test_env();
+    let s = shared(Path::new("cap"));
+    for i in 0..80 {
+        let ip = IpAddr::V4(Ipv4Addr::new(10, i / 200, i % 200, 1));
+        crate::discovery::test_insert(&s, &format!("{i:064x}"), ip);
+    }
+    assert!(s.peers.lock().unwrap().len() <= 64);
+    let one = shared(Path::new("cap-ip"));
+    let ip: IpAddr = "192.168.8.8".parse().unwrap();
+    for i in 0..20 {
+        crate::discovery::test_insert(&one, &format!("{:064x}", 1000 + i), ip);
+    }
+    assert_eq!(
+        one.peers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.address.ip() == ip)
+            .count(),
+        8
+    );
+}
+
+#[test]
+fn public_addresses_are_not_treated_as_lan() {
+    let _env = super::test_env();
+    assert!(is_lan("192.168.1.20".parse().unwrap()));
+    assert!(is_lan("10.1.2.3".parse().unwrap()));
+    assert!(is_lan("127.0.0.1".parse().unwrap()));
+    assert!(is_lan("169.254.1.1".parse().unwrap()));
+    assert!(is_lan("100.64.1.1".parse().unwrap()));
+    assert!(!is_lan("8.8.8.8".parse().unwrap()));
+    assert!(!is_lan("1.1.1.1".parse().unwrap()));
+}
+
+#[test]
+fn trusted_batches_over_100_gb_still_ask() {
+    let _env = super::test_env();
+    assert!(!needs_confirm(true, CONFIRM_BATCH));
+    assert!(needs_confirm(true, CONFIRM_BATCH + 1));
+    assert!(needs_confirm(false, 1));
+}
+
+#[test]
+fn a_batch_larger_than_one_terabyte_is_refused() {
+    let _env = super::test_env();
+    let huge = 100 * 1024 * 1024 * 1024;
+    let entries: Vec<Entry> = (0..11).map(|i| file(&format!("f{i}"), huge)).collect();
+    assert!(validate(&entries).is_err());
+}
+
+#[test]
+fn names_that_differ_only_by_normalization_are_rejected() {
+    let _env = super::test_env();
+    let entries = vec![
+        file("caf\u{00e9}.txt", 1),
+        file("cafe\u{0301}.txt", 1),
+    ];
+    assert!(validate(&entries).is_err());
+}
+
+#[test]
+fn a_manual_send_pins_the_answered_key() {
+    let _env = super::test_env();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("f"), b"x").unwrap();
+    let sender = shared(dir.path());
+    let receiver = trusting(&dir.path().join("recv"), &sender);
+    let (addr, h) = one_server(receiver.clone());
+    let t = send_now(&sender, addr, files(&[&dir.path().join("f")]));
+    assert_eq!(t.stage, Stage::Done, "{}", t.detail);
+    assert!(h.join().unwrap());
+    assert_eq!(sender.pinned_id(addr.ip()), receiver.id());
+}
+
+#[test]
+fn only_one_receive_can_hold_a_resume_key() {
+    let _env = super::test_env();
+    let key = "ab".repeat(16);
+    let held = resume::try_busy(&key);
+    assert!(held.is_some());
+    assert!(resume::try_busy(&key).is_none());
+    drop(held);
+    assert!(resume::try_busy(&key).is_some());
+}
+
+#[test]
+fn resume_rereads_the_partial_from_the_first_byte() {
+    let _env = super::test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let part = dir.path().join("piece");
+    fs::write(&part, b"abcdef").unwrap();
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(&part)
+        .unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    let mut got = Vec::new();
+    file.read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"abcdef");
+}
+
+#[test]
+fn a_changed_file_is_sent_again_instead_of_skipping_it() {
+    let _env = super::test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("recv");
+    let small = dir.path().join("a.txt");
+    let big = dir.path().join("b.bin");
+    fs::write(&small, b"hello").unwrap();
+    fs::write(&big, data(300_000)).unwrap();
+    let sender = shared(dir.path());
+    let receiver = trusting(&dest, &sender);
+    let (addr, h) = one_server(receiver.clone());
+    let id = start(&sender, addr, files(&[&small, &big]));
+    wait_for(|| dest.join("a.txt").is_file());
+    sender
+        .transfer(id)
+        .unwrap()
+        .cancel
+        .store(true, Ordering::Relaxed);
+    assert!(!h.join().unwrap());
+    wait_for(|| {
+        receiver
+            .transfers
+            .lock()
+            .unwrap()
+            .first()
+            .is_some_and(|t| t.stage == Stage::Failed)
+    });
+    fs::write(dest.join("a.txt"), b"HELLO").unwrap();
+    let (addr, h) = one_server(receiver.clone());
+    let t = send_now(&sender, addr, files(&[&small, &big]));
+    assert_eq!(t.stage, Stage::Done, "{}", t.detail);
+    assert!(h.join().unwrap());
+    assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"hello");
+    assert_eq!(fs::read(dest.join("b.bin")).unwrap(), fs::read(&big).unwrap());
+}
+
+#[test]
+fn too_many_unread_texts_are_declined() {
+    let _env = super::test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let sender = shared(dir.path());
+    let receiver = trusting(&dir.path().join("recv"), &sender);
+    for i in 0..8 {
+        receiver.messages.lock().unwrap().push(Message {
+            id: i,
+            peer: "某人".into(),
+            text: "已有".into(),
+        });
+    }
+    let (addr, h) = one_server(receiver);
+    let t = send_now(&sender, addr, Payload::Text("又一条".into()));
+    assert_eq!(t.stage, Stage::Declined, "{}", t.detail);
+    assert!(t.detail.contains("未读"), "{}", t.detail);
+    assert!(h.join().unwrap());
+}
+
+#[test]
+fn direction_overrides_are_removed_from_text() {
+    let _env = super::test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let sender = shared(dir.path());
+    let receiver = shared(&dir.path().join("recv"));
+    let (addr, h) = one_server(receiver.clone());
+    let id = start(
+        &sender,
+        addr,
+        Payload::Text("看 https://example.com/\u{202e}隐藏".into()),
+    );
+    wait_for(|| !receiver.requests.lock().unwrap().is_empty());
+    receiver.requests.lock().unwrap()[0]
+        .decision
+        .send(Answer {
+            accept: true,
+            trust: false,
+        })
+        .unwrap();
+    assert_eq!(finish(&sender, id).stage, Stage::Done);
+    assert!(h.join().unwrap());
+    let text = receiver.messages.lock().unwrap()[0].text.clone();
+    assert!(!text.contains('\u{202e}'));
+    assert!(text.contains("https://example.com/"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_picked_symlink_is_refused() {
+    let _env = super::test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real.txt");
+    fs::write(&real, b"secret").unwrap();
+    let link = dir.path().join("link.txt");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    match scan(std::slice::from_ref(&link), &AtomicBool::new(false)) {
+        Err(err) => {
+            let text = describe(err.as_ref());
+            assert!(text.contains("快捷方式"), "{text}");
+        }
+        Ok(_) => panic!("symlink was accepted"),
+    }
 }

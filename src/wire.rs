@@ -98,13 +98,26 @@ fn about(payload: &[u8]) -> Result<About> {
     Ok(about)
 }
 
+/// Bidirectional and isolate controls can make a name or a link look like
+/// a different one. File names are rejected outright; text is stripped.
+pub fn direction_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+pub fn strip_direction(text: &str) -> String {
+    text.chars().filter(|c| !direction_char(*c)).collect()
+}
+
 /// Device names come from the network: strip control characters and limit
 /// the length before they reach the interface.
 pub fn clean_name(name: &str) -> String {
     let name: String = name
         .chars()
         .filter(|c| {
-            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            !c.is_control() && !direction_char(*c)
         })
         .take(48)
         .collect();

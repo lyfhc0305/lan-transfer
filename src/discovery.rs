@@ -1,13 +1,18 @@
 //! Finding other computers. A short scan runs at startup and when the user
 //! clicks Refresh; there is no periodic broadcast while idle. The listener
-//! stays active to answer other computers, and a "bye" removes a device at once.
-use crate::{model::*, wire::clean_name};
+//! stays active to answer other computers. A "bye" removes a device only when
+//! it comes from the address that device was last verified at.
+use crate::{
+    model::*,
+    network,
+    wire::{self, clean_name, About},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
-    sync::{atomic::Ordering, Arc},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
+    sync::{atomic::Ordering, mpsc, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -25,7 +30,7 @@ enum Kind {
     Bye,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 struct Beacon {
     p: String,
     kind: Kind,
@@ -37,6 +42,94 @@ struct Beacon {
     /// False while this computer does not accept files: others do not list
     /// it, but still answer so it can find them.
     receiving: bool,
+}
+
+/// Nearby list stops growing here, so a flood of random ids cannot fill memory.
+const MAX_PEERS: usize = 64;
+/// New devices one source address may add. Refreshes of a known id do not count.
+const MAX_PEERS_PER_IP: usize = 8;
+
+/// Tests that only exercise the UDP list set this and skip the TCP handshake.
+#[cfg(test)]
+pub static TRUST_BEACONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct Probe {
+    shared: Arc<Shared>,
+    beacon: Beacon,
+    from: IpAddr,
+}
+
+static PROBES: OnceLock<mpsc::SyncSender<Probe>> = OnceLock::new();
+static IN_FLIGHT: OnceLock<Mutex<HashSet<(IpAddr, String)>>> = OnceLock::new();
+
+fn in_flight() -> &'static Mutex<HashSet<(IpAddr, String)>> {
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn ensure_probes() -> &'static mpsc::SyncSender<Probe> {
+    PROBES.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Probe>(32);
+        std::thread::Builder::new()
+            .name("lan-probe".into())
+            .spawn(move || {
+                for job in rx {
+                    let key = (job.from, job.beacon.id.clone());
+                    if probe_id(
+                        &job.shared,
+                        SocketAddr::new(job.from, job.beacon.port),
+                        &job.beacon.id,
+                    ) {
+                        upsert(&job.shared, &job.beacon, job.from);
+                    }
+                    in_flight().lock().unwrap().remove(&key);
+                }
+            })
+            .expect("probe thread");
+        tx
+    })
+}
+
+/// True when `addr` completes a Noise handshake as `expect`.
+pub fn probe_id(shared: &Shared, addr: SocketAddr, expect: &str) -> bool {
+    if addr.port() == 0 || expect.len() != 64 {
+        return false;
+    }
+    let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let me = About {
+        name: shared.settings.lock().unwrap().name.clone(),
+        platform: Platform::this(),
+    };
+    match wire::connect(stream, &shared.identity, &me) {
+        Ok((_, remote)) => remote.id == expect,
+        Err(_) => false,
+    }
+}
+
+fn enqueue_probe(shared: &Arc<Shared>, beacon: &Beacon, from: IpAddr) {
+    if beacon.port == 0 {
+        return;
+    }
+    let key = (from, beacon.id.clone());
+    {
+        let mut flying = in_flight().lock().unwrap();
+        if !flying.insert(key) {
+            return;
+        }
+    }
+    if ensure_probes()
+        .try_send(Probe {
+            shared: shared.clone(),
+            beacon: beacon.clone(),
+            from,
+        })
+        .is_err()
+    {
+        in_flight().lock().unwrap().remove(&(from, beacon.id.clone()));
+    }
 }
 
 pub fn start(shared: Arc<Shared>) {
@@ -62,7 +155,6 @@ pub fn start(shared: Arc<Shared>) {
     let s = shared.clone();
     std::thread::spawn(move || listen(listener, s));
     scan(shared);
-    trim_memory();
 }
 
 /// Run three discovery rounds, then return to the quiet listening-only state.
@@ -82,7 +174,6 @@ pub fn scan(shared: Arc<Shared>) {
         prune(&shared);
         shared.discovery_scanning.store(false, Ordering::Relaxed);
         shared.wake();
-        trim_memory();
     });
 }
 
@@ -167,6 +258,17 @@ fn targets(shared: &Shared) -> Vec<SocketAddr> {
         .collect()
 }
 
+fn trust_beacons() -> bool {
+    #[cfg(test)]
+    {
+        TRUST_BEACONS.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 fn listen(socket: UdpSocket, shared: Arc<Shared>) {
     let mut buf = [0; 2048];
     loop {
@@ -200,13 +302,20 @@ fn listen(socket: UdpSocket, shared: Arc<Shared>) {
         {
             continue;
         }
+        if shared.settings.lock().unwrap().lan_only && !network::is_lan(from.ip()) {
+            continue;
+        }
         match b.kind {
-            Kind::Bye => remove(&shared, &b.id),
+            Kind::Bye => remove_from(&shared, &b.id, from.ip()),
             Kind::Hello | Kind::Reply => {
-                if b.receiving {
+                if !b.receiving {
+                    // "Not receiving" is not proof. Only drop the device when
+                    // the packet comes from the address we already verified.
+                    remove_from(&shared, &b.id, from.ip());
+                } else if verified_here(&shared, &b, from.ip()) || trust_beacons() {
                     upsert(&shared, &b, from.ip());
                 } else {
-                    remove(&shared, &b.id);
+                    enqueue_probe(&shared, &b, from.ip());
                 }
                 if b.kind == Kind::Hello && shared.settings.lock().unwrap().receive {
                     send(&socket, &shared, Kind::Reply, &[from]);
@@ -214,6 +323,18 @@ fn listen(socket: UdpSocket, shared: Arc<Shared>) {
             }
         }
     }
+}
+
+/// A peer we already checked at this exact address. Refreshing it does not
+/// open another handshake.
+fn verified_here(shared: &Shared, b: &Beacon, ip: IpAddr) -> bool {
+    let address = SocketAddr::new(ip, b.port);
+    shared
+        .peers
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p.id == b.id && p.address == address)
 }
 
 fn upsert(shared: &Shared, b: &Beacon, ip: IpAddr) {
@@ -230,6 +351,10 @@ fn upsert(shared: &Shared, b: &Beacon, ip: IpAddr) {
             changed
         }
         None => {
+            let from_here = peers.iter().filter(|p| p.address.ip() == ip).count();
+            if peers.len() >= MAX_PEERS || from_here >= MAX_PEERS_PER_IP {
+                return;
+            }
             peers.push(Peer {
                 id: b.id.clone(),
                 name,
@@ -246,8 +371,18 @@ fn upsert(shared: &Shared, b: &Beacon, ip: IpAddr) {
     }
 }
 
-fn remove(shared: &Shared, id: &str) {
+/// Forget `id` only when the packet came from the address we listed. A bye
+/// from somewhere else can name any public device id and would otherwise
+/// clear the real computer so a lookalike can take its place.
+fn remove_from(shared: &Shared, id: &str, from: IpAddr) {
     let mut peers = shared.peers.lock().unwrap();
+    let same_host = peers
+        .iter()
+        .find(|p| p.id == id)
+        .is_some_and(|p| p.address.ip() == from);
+    if !same_host {
+        return;
+    }
     let before = peers.len();
     peers.retain(|p| p.id != id);
     if peers.len() != before {
@@ -284,4 +419,23 @@ pub fn test_send(socket: &UdpSocket, shared: &Shared, kind: &str, to: SocketAddr
         _ => Kind::Reply,
     };
     send(socket, shared, kind, &[to]);
+}
+
+#[cfg(test)]
+pub fn test_bye(shared: &Shared, id: &str, from: IpAddr) {
+    remove_from(shared, id, from);
+}
+
+#[cfg(test)]
+pub fn test_insert(shared: &Shared, id: &str, ip: IpAddr) {
+    let beacon = Beacon {
+        p: PROTOCOL.into(),
+        kind: Kind::Hello,
+        id: id.to_owned(),
+        name: "设备".into(),
+        platform: Platform::Other,
+        port: PORT,
+        receiving: true,
+    };
+    upsert(shared, &beacon, ip);
 }

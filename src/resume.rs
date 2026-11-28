@@ -8,8 +8,10 @@
 use crate::model::config_dir;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::{Duration, SystemTime},
 };
 
@@ -29,6 +31,12 @@ pub struct State {
     pub folders: Vec<(String, PathBuf)>,
     /// Items saved so far (top level), for the transfers list.
     pub saved: Vec<PathBuf>,
+    /// SHA-256 of each completed file, in list order.
+    #[serde(default)]
+    pub file_hashes: Vec<String>,
+    /// Where each completed file was saved.
+    #[serde(default)]
+    pub file_paths: Vec<PathBuf>,
     /// Received part of the next file.
     pub part: Option<PathBuf>,
 }
@@ -97,4 +105,31 @@ pub fn expire() {
             clear(key);
         }
     }
+}
+
+fn busy_set() -> &'static Mutex<HashSet<String>> {
+    static BUSY: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    BUSY.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Held while one batch key is being received, so a second connection cannot
+/// append to the same partial file.
+pub struct Busy {
+    key: String,
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        busy_set().lock().unwrap().remove(&self.key);
+    }
+}
+
+pub fn try_busy(key: &str) -> Option<Busy> {
+    let mut busy = busy_set().lock().unwrap();
+    if !busy.insert(key.to_owned()) {
+        return None;
+    }
+    Some(Busy {
+        key: key.to_owned(),
+    })
 }
