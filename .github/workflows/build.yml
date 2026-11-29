@@ -38,6 +38,22 @@ jobs:
       - name: Test
         run: cargo test --locked -- --test-threads=1
 
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: clippy
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked -- --test-threads=1
+
   package:
     if: github.event_name != 'pull_request'
     permissions:

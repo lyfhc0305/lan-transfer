@@ -303,15 +303,16 @@ fn validate(entries: &[Entry]) -> Result<()> {
 /// Top-level items of a batch with their total size and file count.
 pub fn summarize(entries: &[Entry]) -> Vec<ItemSummary> {
     let mut items: Vec<ItemSummary> = vec![];
-    let mut index: HashMap<&str, usize> = HashMap::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
     for e in entries {
         let (top, nested) = match e.path.split_once('/') {
             Some((top, _)) => (top, true),
             None => (e.path.as_str(), false),
         };
-        let i = *index.entry(top).or_insert_with(|| {
+        let key = path_key(top);
+        let i = *index.entry(key).or_insert_with(|| {
             items.push(ItemSummary {
-                name: top.to_owned(),
+                name: top.nfc().collect(),
                 dir: false,
                 size: 0,
                 files: 0,
@@ -340,20 +341,91 @@ struct Source {
     file_id: Option<(u64, u64)>,
 }
 
-fn file_identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
+#[cfg(unix)]
+fn file_identity_unix(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity_handle(file: &File) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct FileTime {
+        dwLowDateTime: u32,
+        dwHighDateTime: u32,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ByHandleFileInformation {
+        dwFileAttributes: u32,
+        ftCreationTime: FileTime,
+        ftLastAccessTime: FileTime,
+        ftLastWriteTime: FileTime,
+        dwVolumeSerialNumber: u32,
+        nFileSizeHigh: u32,
+        nFileSizeLow: u32,
+        nNumberOfLinks: u32,
+        nFileIndexHigh: u32,
+        nFileIndexLow: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut std::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+    // SAFETY: `file.as_raw_handle()` is a valid open handle for the call duration
+    // and `info` points to properly aligned writable memory.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: GetFileInformationByHandle returned non-zero and initialized `info`.
+    let info = unsafe { info.assume_init() };
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+fn file_identity_from_path(path: &Path, meta: &fs::Metadata) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        Some((meta.dev(), meta.ino()))
+        let _ = path;
+        file_identity_unix(meta)
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        Some((u64::from(meta.volume_serial_number()?), meta.file_index()?))
+        let _ = meta;
+        File::open(path).ok().and_then(|f| file_identity_handle(&f))
     }
     #[cfg(not(any(unix, windows)))]
     {
+        let _ = (path, meta);
+        None
+    }
+}
+
+fn file_identity_from_file(file: &File, meta: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let _ = file;
+        file_identity_unix(meta)
+    }
+    #[cfg(windows)]
+    {
         let _ = meta;
+        file_identity_handle(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, meta);
         None
     }
 }
@@ -370,15 +442,13 @@ fn scan(paths: &[PathBuf], cancel: &AtomicBool) -> Result<(Vec<Source>, usize)> 
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let sym = fs::symlink_metadata(path)
+        let meta = fs::symlink_metadata(path)
             .map_err(|e| fail(format!("无法读取「{shown}」：{}", describe(&e))))?;
-        if sym.file_type().is_symlink() {
+        if meta.file_type().is_symlink() {
             return Err(fail(format!(
                 "「{shown}」是快捷方式。请选择它指向的文件或文件夹再发送"
             )));
         }
-        let meta = fs::metadata(path)
-            .map_err(|e| fail(format!("无法读取「{shown}」：{}", describe(&e))))?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -419,7 +489,7 @@ fn scan(paths: &[PathBuf], cancel: &AtomicBool) -> Result<(Vec<Source>, usize)> 
                 },
                 path: path.clone(),
                 modified: meta.modified().ok(),
-                file_id: file_identity(&meta),
+                file_id: file_identity_from_path(path, &meta),
             });
         } else {
             skipped += 1;
@@ -494,6 +564,7 @@ fn walk(
             });
             walk(&child.path(), &path, depth + 1, out, skipped, cancel)?;
         } else if kind.is_file() {
+            let child_path = child.path();
             match child.metadata() {
                 Ok(m) if m.len() <= MAX_FILE => out.push(Source {
                     entry: Entry {
@@ -501,9 +572,9 @@ fn walk(
                         size: m.len(),
                         dir: false,
                     },
-                    path: child.path(),
+                    file_id: file_identity_from_path(&child_path, &m),
+                    path: child_path,
                     modified: m.modified().ok(),
-                    file_id: file_identity(&m),
                 }),
                 _ => *skipped += 1,
             }
@@ -800,9 +871,6 @@ fn serve_with(listener: TcpListener, shared: Arc<Shared>, greeting: Duration) {
         std::thread::spawn(move || {
             let _ = handle_within(s, &shared, greeting);
             drop(slot);
-            if !shared.active() {
-                trim_memory();
-            }
         });
     }
 }
@@ -848,7 +916,7 @@ fn handle_within(stream: TcpStream, shared: &Arc<Shared>, greeting: Duration) ->
         return Ok(());
     }
     match offer {
-        Offer::Text { text } => receive_text(ch, shared, &remote, ip, text),
+        Offer::Text { text } => receive_text(ch, shared, &remote, ip, text, trusted),
         Offer::Files {
             entries,
             resume: batch,
@@ -874,100 +942,97 @@ fn receive_text(
     remote: &Remote,
     ip: IpAddr,
     text: String,
+    trusted: bool,
 ) -> Result<()> {
-    if text.trim().is_empty() || text.len() > MAX_TEXT {
+    if text.len() > MAX_TEXT {
         ch.send_json(&Reply::no("文字为空或过长"))?;
         return Err(fail("文字为空或过长"));
     }
     let text = strip_direction(&text);
+    if text.trim().is_empty() {
+        ch.send_json(&Reply::no("文字为空或过长"))?;
+        return Err(fail("文字为空或过长"));
+    }
     if shared.messages.lock().unwrap().len() >= MAX_MESSAGES {
         ch.send_json(&Reply::no("对方还有文字未读"))?;
         return Ok(());
     }
-    let settings = shared.settings.lock().unwrap().clone();
-    let trusted = settings.is_trusted(&remote.id);
     let mut t = Transfer::new(false, &remote.about.name, ip.to_string());
     t.text = Some(text.clone());
     t.total = text.len() as u64;
-    t.stage = if trusted { Stage::Done } else { Stage::Waiting };
-    if trusted {
-        t.done = t.total;
-    }
+    t.stage = Stage::Waiting;
     let (id, cancel) = shared.add(t);
     let _watch = watch_cancel(ch.stream(), &cancel)?;
-    if !trusted {
-        let (tx, rx) = mpsc::sync_channel(1);
-        shared.requests.lock().unwrap().push(Request {
-            id,
-            peer: remote.about.name.clone(),
-            peer_id: remote.id.clone(),
-            platform: remote.about.platform,
-            address: ip.to_string(),
-            items: vec![],
-            files: 0,
-            total: text.len() as u64,
-            created: Instant::now(),
-            decision: tx,
-            text: Some(text.clone()),
-        });
-        shared.show();
-        let decision = await_decision(ch.stream(), &rx);
-        shared.requests.lock().unwrap().retain(|r| r.id != id);
-        shared.wake();
-        match decision {
-            Decision::Accepted { trust: true } => trust(
-                shared,
-                &remote.id,
-                &remote.about.name,
-                remote.about.platform,
-                &ip.to_string(),
-            ),
-            Decision::Accepted { trust: false } => {}
-            Decision::SenderLeft => {
-                shared.update(id, |t| {
-                    t.stage = Stage::Cancelled;
-                    t.detail = "对方已取消发送".into();
-                });
-                return Err(ended(Stage::Cancelled, "对方已取消发送"));
-            }
-            Decision::Rejected => {
-                let _ = ch.send_json(&Reply::no("对方拒绝了接收"));
-                shared.update(id, |t| {
-                    t.stage = Stage::Declined;
-                    t.detail = "已拒绝".into();
-                });
-                return Err(ended(Stage::Declined, "已拒绝"));
-            }
-            Decision::TimedOut => {
-                let _ = ch.send_json(&Reply::no("对方没有在两分钟内确认"));
-                shared.update(id, |t| {
-                    t.stage = Stage::Declined;
-                    t.detail = "超时未确认，已自动拒绝".into();
-                });
-                return Err(ended(Stage::Declined, "超时未确认，已自动拒绝"));
+    let outcome = (|| -> Result<()> {
+        if !trusted {
+            let (tx, rx) = mpsc::sync_channel(1);
+            shared.requests.lock().unwrap().push(Request {
+                id,
+                peer: remote.about.name.clone(),
+                peer_id: remote.id.clone(),
+                platform: remote.about.platform,
+                address: ip.to_string(),
+                items: vec![],
+                files: 0,
+                total: text.len() as u64,
+                created: Instant::now(),
+                decision: tx,
+                text: Some(text.clone()),
+            });
+            shared.show();
+            let decision = await_decision(ch.stream(), &rx);
+            shared.requests.lock().unwrap().retain(|r| r.id != id);
+            shared.wake();
+            match decision {
+                Decision::Accepted { trust: true } => trust(
+                    shared,
+                    &remote.id,
+                    &remote.about.name,
+                    remote.about.platform,
+                    &ip.to_string(),
+                ),
+                Decision::Accepted { trust: false } => {}
+                Decision::SenderLeft => return Err(ended(Stage::Cancelled, "对方已取消发送")),
+                Decision::Rejected => {
+                    let _ = ch.send_json(&Reply::no("对方拒绝了接收"));
+                    return Err(ended(Stage::Declined, "已拒绝"));
+                }
+                Decision::TimedOut => {
+                    let _ = ch.send_json(&Reply::no("对方没有在两分钟内确认"));
+                    return Err(ended(Stage::Declined, "超时未确认，已自动拒绝"));
+                }
             }
         }
-    }
-    cancelled(&cancel)?;
-    if let Err(e) = ch.send_json(&Reply::yes(None)) {
-        shared.update(id, |t| {
-            t.stage = Stage::Failed;
-            t.detail = describe(e.as_ref());
-        });
-        return Err(e);
-    }
-    shared.messages.lock().unwrap().push(Message {
-        id,
-        peer: remote.about.name.clone(),
-        text: text.clone(),
-    });
+        cancelled(&cancel)?;
+        {
+            let mut messages = shared.messages.lock().unwrap();
+            if messages.len() >= MAX_MESSAGES {
+                drop(messages);
+                let _ = ch.send_json(&Reply::no("对方还有文字未读"));
+                return Err(ended(Stage::Declined, "还有文字未读"));
+            }
+            messages.push(Message {
+                id,
+                peer: remote.about.name.clone(),
+                text: text.clone(),
+            });
+        }
+        if let Err(e) = ch.send_json(&Reply::yes(None)) {
+            shared.messages.lock().unwrap().retain(|m| m.id != id);
+            return Err(e);
+        }
+        Ok(())
+    })();
     shared.update(id, |t| {
-        t.stage = Stage::Done;
-        t.done = t.total;
-        t.text = Some(text);
+        conclude(t, &outcome, &cancel);
+        if outcome.is_ok() {
+            t.text = Some(text);
+        }
     });
-    shared.show();
-    Ok(())
+    if outcome.is_ok() {
+        shared.show();
+    }
+    outcome
 }
 
 /// Hash of a batch's entries, to recognise it when it is sent again.
@@ -980,13 +1045,15 @@ fn entries_hash(entries: &[Entry]) -> String {
 /// Where an earlier attempt at this batch stopped, if it can be continued.
 fn resumable(key: &str, remote: &Remote, entries: &[Entry], folder: &Path) -> Option<Partial> {
     let state = resume::load(key)?;
+    if state.sender != remote.id {
+        return None;
+    }
     let sizes: Vec<u64> = entries.iter().filter(|e| !e.dir).map(|e| e.size).collect();
-    if state.sender != remote.id
-        || state.entries != entries_hash(entries)
+    if state.entries != entries_hash(entries)
         || state.root != folder
         || state.files_done > sizes.len()
     {
-        resume::clear(key);
+        resume::clear_for(&remote.id, key);
         return None;
     }
     let part = state.part.filter(|part| {
@@ -999,7 +1066,11 @@ fn resumable(key: &str, remote: &Remote, entries: &[Entry], folder: &Path) -> Op
     });
     Some(Partial {
         files_done: state.files_done,
-        folders: state.folders.into_iter().collect(),
+        folders: state
+            .folders
+            .into_iter()
+            .map(|(k, v)| (path_key(&k), v))
+            .collect(),
         saved: state.saved,
         file_hashes: state.file_hashes,
         file_paths: state.file_paths,
@@ -1010,28 +1081,45 @@ fn resumable(key: &str, remote: &Remote, entries: &[Entry], folder: &Path) -> Op
 }
 
 /// Drop completed files that are gone or no longer match the hash we stored.
-/// Old progress files have no hashes and start over.
-fn settle_resume(partial: &mut Partial, entries: &[Entry]) {
+/// Old progress files lacking hashes/paths are cleared and started over cleanly.
+fn settle_resume(
+    key: &str,
+    sender: &str,
+    partial: &mut Partial,
+    entries: &[Entry],
+    cancel: &AtomicBool,
+) -> Result<()> {
+    if partial.file_paths.len() < partial.files_done
+        || partial.file_hashes.len() < partial.files_done
+    {
+        resume::clear_for(sender, key);
+        if let Some(part) = partial.part.take() {
+            let _ = fs::remove_file(part);
+        }
+        *partial = Partial::default();
+        return Ok(());
+    }
     let files: Vec<&Entry> = entries.iter().filter(|e| !e.dir).collect();
     let mut ok = 0;
     while ok < partial.files_done && ok < files.len() {
-        let (Some(path), Some(hash)) = (
-            partial.file_paths.get(ok),
-            partial.file_hashes.get(ok),
-        ) else {
-            break;
-        };
+        cancelled(cancel)?;
+        let path = &partial.file_paths[ok];
+        let hash = &partial.file_hashes[ok];
         let size_ok = fs::metadata(path).is_ok_and(|m| m.len() == files[ok].size);
-        let hash_ok = size_ok && hash_file(path).as_deref() == Some(hash.as_str());
+        let hash_ok = if size_ok {
+            hash_file(path, cancel)?.as_deref() == Some(hash.as_str())
+        } else {
+            false
+        };
         if !hash_ok {
             break;
         }
         ok += 1;
     }
     if ok < partial.files_done {
-        if let Some(path) = partial.file_paths.get(ok).cloned() {
-            let _ = fs::remove_file(&path);
-            partial.saved.retain(|saved| saved != &path);
+        for path in &partial.file_paths[ok..] {
+            let _ = fs::remove_file(path);
+            partial.saved.retain(|saved| saved != path);
         }
         partial.files_done = ok;
         partial.file_hashes.truncate(ok);
@@ -1040,24 +1128,40 @@ fn settle_resume(partial: &mut Partial, entries: &[Entry]) {
             let _ = fs::remove_file(part);
         }
     }
+    Ok(())
 }
 
 fn needs_confirm(trusted: bool, total: u64) -> bool {
     !trusted || total > CONFIRM_BATCH
 }
 
-fn hash_file(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
+fn remaining_bytes(entries: &[Entry], files_done: usize, resume_offset: u64) -> u64 {
+    let total: u64 = entries.iter().filter(|e| !e.dir).map(|e| e.size).sum();
+    let already_saved: u64 = entries
+        .iter()
+        .filter(|e| !e.dir)
+        .take(files_done)
+        .map(|e| e.size)
+        .sum();
+    total.saturating_sub(already_saved.saturating_add(resume_offset))
+}
+
+fn hash_file(path: &Path, cancel: &AtomicBool) -> Result<Option<String>> {
+    let Ok(mut file) = File::open(path) else {
+        return Ok(None);
+    };
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; CHUNK];
     loop {
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
+        cancelled(cancel)?;
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return Ok(None),
+        };
         hasher.update(&buf[..n]);
     }
-    Some(to_hex(&hasher.finalize()))
+    Ok(Some(to_hex(&hasher.finalize())))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1075,17 +1179,6 @@ fn receive_files(
         let _ = ch.send_json(&Reply::no(describe(e.as_ref())));
         return Err(e);
     }
-    let _busy = if let Some(key) = key {
-        match resume::try_busy(key) {
-            Some(guard) => Some(guard),
-            None => {
-                let _ = ch.send_json(&Reply::no("同一批文件正在接收"));
-                return Err(fail("同一批文件正在接收"));
-            }
-        }
-    } else {
-        None
-    };
     let items = summarize(&entries);
     let mut t = Transfer::new(false, &remote.about.name, ip.to_string());
     t.items = items.iter().map(|i| i.name.clone()).collect();
@@ -1095,22 +1188,9 @@ fn receive_files(
     let (files, total) = (t.files, t.total);
     let (id, cancel) = shared.add(t);
     let _watch = watch_cancel(ch.stream(), &cancel)?;
-    let mut partial = key
-        .and_then(|k| resumable(k, remote, &entries, folder))
-        .unwrap_or_default();
-    settle_resume(&mut partial, &entries);
-    let resume_at = if key.is_some() && (partial.files_done > 0 || partial.part.is_some()) {
-        Some(ResumeAt {
-            files: partial.files_done,
-            offset: partial
-                .part
-                .as_ref()
-                .and_then(|part| fs::metadata(part).ok())
-                .map_or(0, |m| m.len()),
-        })
-    } else {
-        None
-    };
+    let mut partial = Partial::default();
+    let mut _busy = None;
+    let mut resume_armed = false;
     let ask = needs_confirm(trusted, total);
     let outcome = (|| -> Result<()> {
         if ask {
@@ -1153,12 +1233,40 @@ fn receive_files(
             }
         }
         cancelled(&cancel)?;
+        if let Some(key) = key {
+            match resume::try_busy(&remote.id, key) {
+                Some(guard) => _busy = Some(guard),
+                None => {
+                    let _ = ch.send_json(&Reply::no("同一批文件正在接收"));
+                    return Err(fail("同一批文件正在接收"));
+                }
+            }
+            if let Some(mut loaded) = resumable(key, remote, &entries, folder) {
+                settle_resume(key, &remote.id, &mut loaded, &entries, &cancel)?;
+                partial = loaded;
+            }
+            resume_armed = true;
+        }
+        let resume_offset = partial
+            .part
+            .as_ref()
+            .and_then(|part| fs::metadata(part).ok())
+            .map_or(0, |m| m.len());
+        let resume_at = if key.is_some() && (partial.files_done > 0 || partial.part.is_some()) {
+            Some(ResumeAt {
+                files: partial.files_done,
+                offset: resume_offset,
+            })
+        } else {
+            None
+        };
         if let Err(e) = fs::create_dir_all(folder) {
             let _ = ch.send_json(&Reply::no("对方无法写入接收文件夹"));
             return Err(fail(format!("无法创建接收文件夹：{}", describe(&e))));
         }
+        let remaining = remaining_bytes(&entries, partial.files_done, resume_offset);
         if let Some(free) = free_space(folder) {
-            if free < total {
+            if free < remaining {
                 let _ = ch.send_json(&Reply::no("对方磁盘空间不足"));
                 return Err(fail("磁盘空间不足"));
             }
@@ -1173,17 +1281,22 @@ fn receive_files(
         })?;
         Ok(())
     })();
-    let kept = key.is_some_and(|key| {
-        keep_or_forget(
-            key,
-            &outcome,
-            &cancel,
-            remote,
-            &entries,
-            folder,
-            &mut partial,
-        )
-    });
+    let kept = if resume_armed {
+        key.is_some_and(|key| {
+            keep_or_forget(
+                key,
+                &outcome,
+                &cancel,
+                remote,
+                &entries,
+                folder,
+                &mut partial,
+            )
+        })
+    } else {
+        false
+    };
+    drop(_busy);
     let saved = partial.saved.clone();
     shared.update(id, |t| {
         t.saved = saved.clone();
@@ -1248,7 +1361,7 @@ fn keep_or_forget(
                 }
             }
             if partial.files_done == 0 && part.is_none() {
-                resume::clear(key);
+                resume::clear_for(&remote.id, key);
                 return false;
             }
             resume::save(
@@ -1268,7 +1381,7 @@ fn keep_or_forget(
             true
         }
         _ => {
-            resume::clear(key);
+            resume::clear_for(&remote.id, key);
             false
         }
     }
@@ -1311,6 +1424,8 @@ fn receive_entries(
             Some((top, rest)) => (top, Some(rest)),
             None => (e.path.as_str(), None),
         };
+        let top_nfc: String = top.nfc().collect();
+        let top_key = path_key(top);
         if !e.dir {
             files += 1;
             if files <= partial.files_done {
@@ -1323,7 +1438,7 @@ fn receive_entries(
         if !e.dir && rest.is_none() {
             progress.file(&e.path);
             let (temp, hash) = receive_file(ch, e.size, root, partial, cancel, &mut progress)?;
-            let saved = persist_free(temp, root, top)?;
+            let saved = persist_free(temp, root, &top_nfc)?;
             partial.file_paths.push(saved.clone());
             partial.file_hashes.push(hash);
             partial.saved.push(saved);
@@ -1331,12 +1446,12 @@ fn receive_entries(
             progress.file_done();
             continue;
         }
-        let base = match partial.folders.get(top) {
+        let base = match partial.folders.get(&top_key) {
             Some(p) => p.clone(),
             None => {
-                let p = claim_folder(root, top)?;
+                let p = claim_folder(root, &top_nfc)?;
                 partial.saved.push(p.clone());
-                partial.folders.insert(top.to_owned(), p.clone());
+                partial.folders.insert(top_key, p.clone());
                 p
             }
         };
@@ -1574,11 +1689,33 @@ pub fn send(shared: Arc<Shared>, target: Target, payload: Payload) -> u64 {
             }
             Err(_) => {}
         }
-        if !shared.active() {
-            trim_memory();
-        }
     });
     id
+}
+
+/// Wait until bytes arrive on `stream` (or EOF/error) while polling `cancel`,
+/// because on Windows `shutdown()` from another thread does not reliably wake
+/// a blocking `recv()` with a long timeout.
+fn wait_for_reply(stream: &TcpStream, cancel: &AtomicBool, timeout: Duration) -> Result<()> {
+    let start = Instant::now();
+    stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+    loop {
+        cancelled(cancel)?;
+        if start.elapsed() >= timeout {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out").into());
+        }
+        match stream.peek(&mut [0; 1]) {
+            Ok(_) => return Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 fn send_batch(
@@ -1626,19 +1763,29 @@ fn send_batch(
     configure(&stream, Duration::from_secs(15))?;
     let _watch = watch_cancel(&stream, cancel)?;
     let (mut ch, remote) = wire::connect(stream, &shared.identity, &about(shared))?;
-    if !target.id.is_empty() && remote.id != target.id {
+    let expected_id = if !target.id.is_empty() {
+        target.id.clone()
+    } else {
+        shared.pinned_id(target.address.ip())
+    };
+    if !expected_id.is_empty() && remote.id != expected_id {
         return Err(fail("对方的设备身份与列表中的不一致，为安全起见已停止发送"));
     }
     shared.pin_address(target.address.ip(), &remote.id);
     remember(shared, &remote, target.address.ip());
     shared.update(id, |t| {
         t.peer = remote.about.name.clone();
+        t.target = Some((target.address, remote.id.clone()));
         t.stage = Stage::Waiting;
     });
     ch.send_json(&offer)?;
     // The receiver may take up to CONSENT_TIMEOUT to answer.
-    ch.stream()
-        .set_read_timeout(Some(CONSENT_TIMEOUT + Duration::from_secs(15)))?;
+    wait_for_reply(
+        ch.stream(),
+        cancel,
+        CONSENT_TIMEOUT + Duration::from_secs(15),
+    )?;
+    ch.stream().set_read_timeout(Some(Duration::from_secs(15)))?;
     let reply: Reply = ch.recv_json(64 * 1024)?;
     if !reply.accept {
         let reason = if reply.reason.is_empty() {
@@ -1683,7 +1830,8 @@ fn send_batch(
         let meta = file.metadata()?;
         if meta.len() != s.entry.size
             || s.modified.is_some_and(|t| meta.modified().ok() != Some(t))
-            || s.file_id.is_some_and(|id| file_identity(&meta) != Some(id))
+            || s.file_id
+                .is_some_and(|id| file_identity_from_file(&file, &meta) != Some(id))
         {
             return Err(changed());
         }

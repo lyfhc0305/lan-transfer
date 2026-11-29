@@ -54,11 +54,14 @@ impl App {
         let pinned = self.shared.pinned.lock().unwrap().clone();
         drop(settings);
         for m in &self.manual {
-            if peers.iter().any(|p| p.address.ip() == m.address.ip()) {
+            let id = pinned.get(&m.address.ip()).cloned().unwrap_or_default();
+            if peers
+                .iter()
+                .any(|p| p.address.ip() == m.address.ip() && (id.is_empty() || p.id == id))
+            {
                 continue;
             }
             let ip = m.address.ip().to_string();
-            let id = pinned.get(&m.address.ip()).cloned().unwrap_or_default();
             tiles.push(Tile {
                 key: format!("ip:{}", m.address),
                 name: ip.clone(),
@@ -80,7 +83,7 @@ impl App {
         tiles
     }
 
-    fn selected_target(&self) -> Option<Target> {
+    pub(super) fn selected_target(&self) -> Option<Target> {
         let key = self.selected.as_ref()?;
         let peers = self.shared.peers.lock().unwrap();
         if let Some(p) = peers.iter().find(|p| &p.id == key) {
@@ -95,11 +98,14 @@ impl App {
             .manual
             .iter()
             .find(|m| m.address.to_string() == addr_str)?;
-        if peers.iter().any(|p| p.address.ip() == m.address.ip()) {
+        let id = self.shared.pinned_id(m.address.ip());
+        if peers
+            .iter()
+            .any(|p| p.address.ip() == m.address.ip() && (id.is_empty() || p.id == id))
+        {
             return None;
         }
         let ip = m.address.ip().to_string();
-        let id = self.shared.pinned_id(m.address.ip());
         Some(Target {
             address: m.address,
             id,
@@ -111,17 +117,20 @@ impl App {
 
     fn devices(&mut self, ui: &mut Ui) {
         let tiles = self.tiles();
-        // An address typed in has answered: select the discovered device.
+        // An address typed in has answered: select the discovered device,
+        // unless the address is pinned to a different verified identity.
         if let Some(address) = self
             .selected
             .as_deref()
             .and_then(|k| k.strip_prefix("ip:"))
             .and_then(|a| a.parse::<SocketAddr>().ok())
         {
-            if let Some(t) = tiles
-                .iter()
-                .find(|t| !t.manual && t.target.address.ip() == address.ip())
-            {
+            let pinned_id = self.shared.pinned_id(address.ip());
+            if let Some(t) = tiles.iter().find(|t| {
+                !t.manual
+                    && t.target.address.ip() == address.ip()
+                    && (pinned_id.is_empty() || t.target.id == pinned_id)
+            }) {
                 self.selected = Some(t.key.clone());
             }
         }

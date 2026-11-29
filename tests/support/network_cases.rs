@@ -814,8 +814,15 @@ fn discovery_scans_are_coalesced_and_expired_peers_are_pruned() {
 
 #[test]
 fn discovery_finds_devices_and_forgets_them_after_bye() {
+    struct TrustBeaconsGuard;
+    impl Drop for TrustBeaconsGuard {
+        fn drop(&mut self) {
+            crate::discovery::TRUST_BEACONS.store(false, Ordering::Relaxed);
+        }
+    }
     let _env = super::test_env();
     crate::discovery::TRUST_BEACONS.store(true, Ordering::Relaxed);
+    let _trust_guard = TrustBeaconsGuard;
     let a = shared(Path::new("a"));
     let b = shared(Path::new("b"));
     b.settings.lock().unwrap().name = "设备 B".into();
@@ -845,7 +852,6 @@ fn discovery_finds_devices_and_forgets_them_after_bye() {
     crate::discovery::test_send(&sock_b, &b, "hello", addr_a);
     thread::sleep(Duration::from_millis(300));
     assert!(a.peers.lock().unwrap().is_empty());
-    crate::discovery::TRUST_BEACONS.store(false, Ordering::Relaxed);
 }
 
 #[test]
@@ -853,15 +859,14 @@ fn a_listed_device_must_prove_the_advertised_key() {
     let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
     let receiver = shared(dir.path());
+    receiver.settings.lock().unwrap().name = "已认证设备".into();
     let asker = shared(dir.path());
     let (addr, _h) = one_server(receiver.clone());
-    assert!(crate::discovery::probe_id(&asker, addr, &receiver.id()));
+    let about = crate::discovery::probe_id(&asker, addr, &receiver.id()).expect("authenticated");
+    assert_eq!(about.name, "已认证设备");
+    assert_eq!(about.platform, Platform::this());
     let (addr, _h) = one_server(receiver);
-    assert!(!crate::discovery::probe_id(
-        &asker,
-        addr,
-        &"ab".repeat(32)
-    ));
+    assert!(crate::discovery::probe_id(&asker, addr, &"ab".repeat(32)).is_none());
 }
 
 #[test]
@@ -963,28 +968,87 @@ fn a_manual_send_pins_the_answered_key() {
 fn only_one_receive_can_hold_a_resume_key() {
     let _env = super::test_env();
     let key = "ab".repeat(16);
-    let held = resume::try_busy(&key);
-    assert!(held.is_some());
-    assert!(resume::try_busy(&key).is_none());
-    drop(held);
-    assert!(resume::try_busy(&key).is_some());
+    let sender_a = "11".repeat(32);
+    let sender_b = "22".repeat(32);
+    let held_a = resume::try_busy(&sender_a, &key);
+    assert!(held_a.is_some());
+    assert!(resume::try_busy(&sender_a, &key).is_none());
+    // Another sender using the same key cannot be blocked or block sender_a.
+    let held_b = resume::try_busy(&sender_b, &key);
+    assert!(held_b.is_some());
+    drop(held_a);
+    drop(held_b);
+    assert!(resume::try_busy(&sender_a, &key).is_some());
+
+    // Loading with a mismatched sender returns None without deleting sender_a's state.
+    let dir = tempfile::tempdir().unwrap();
+    let entries = vec![file("x.bin", 10)];
+    resume::save(
+        &key,
+        &resume::State {
+            sender: sender_a.clone(),
+            entries: entries_hash(&entries),
+            root: dir.path().to_path_buf(),
+            files_done: 0,
+            folders: vec![],
+            saved: vec![],
+            file_hashes: vec![],
+            file_paths: vec![],
+            part: None,
+        },
+    );
+    let wrong_remote = Remote {
+        id: sender_b,
+        about: About {
+            name: "B".into(),
+            platform: Platform::Other,
+        },
+    };
+    assert!(resumable(&key, &wrong_remote, &entries, dir.path()).is_none());
+    assert!(
+        resume::load(&key).is_some_and(|s| s.sender == sender_a),
+        "wrong sender must not clear another sender's resume state"
+    );
+    resume::clear(&key);
 }
 
 #[test]
 fn resume_rereads_the_partial_from_the_first_byte() {
     let _env = super::test_env();
     let dir = tempfile::tempdir().unwrap();
-    let part = dir.path().join("piece");
-    fs::write(&part, b"abcdef").unwrap();
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .open(&part)
-        .unwrap();
-    file.seek(SeekFrom::Start(0)).unwrap();
-    let mut got = Vec::new();
-    file.read_to_end(&mut got).unwrap();
-    assert_eq!(got, b"abcdef");
+    let dest = dir.path().join("recv");
+    fs::create_dir_all(&dest).unwrap();
+    let src = dir.path().join("single.bin");
+    let content = data(200_000);
+    fs::write(&src, &content).unwrap();
+    let sender = shared(dir.path());
+    let receiver = trusting(&dest, &sender);
+    let (sources, _) = scan(std::slice::from_ref(&src), &AtomicBool::new(false)).unwrap();
+    let key = batch_key(&sources);
+    let entries: Vec<Entry> = sources.iter().map(|s| s.entry.clone()).collect();
+    let part = resume::part_path(&dest, &key);
+    // Pre-seed the first 70_000 bytes as a kept partial file.
+    fs::write(&part, &content[..70_000]).unwrap();
+    resume::save(
+        &key,
+        &resume::State {
+            sender: sender.id(),
+            entries: entries_hash(&entries),
+            root: dest.clone(),
+            files_done: 0,
+            folders: vec![],
+            saved: vec![],
+            file_hashes: vec![],
+            file_paths: vec![],
+            part: Some(part.clone()),
+        },
+    );
+    let (addr, h) = one_server(receiver.clone());
+    let t = send_now(&sender, addr, files(&[&src]));
+    assert_eq!(t.stage, Stage::Done, "{}", t.detail);
+    assert!(h.join().unwrap());
+    assert!(!part.exists());
+    assert_eq!(fs::read(dest.join("single.bin")).unwrap(), content);
 }
 
 #[test]
@@ -1087,4 +1151,326 @@ fn a_picked_symlink_is_refused() {
         }
         Ok(_) => panic!("symlink was accepted"),
     }
+}
+
+#[test]
+fn file_identity_distinguishes_files_and_populates_scan() {
+    let _env = super::test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("sub");
+    fs::create_dir_all(&folder).unwrap();
+    let f1 = dir.path().join("a.txt");
+    let f2 = folder.join("b.txt");
+    fs::write(&f1, b"12345").unwrap();
+    fs::write(&f2, b"12345").unwrap();
+
+    let m1 = fs::metadata(&f1).unwrap();
+    let m2 = fs::metadata(&f2).unwrap();
+    let id1_path = file_identity_from_path(&f1, &m1).expect("file identity from path");
+    let id2_path = file_identity_from_path(&f2, &m2).expect("file identity from path");
+    let opened1 = File::open(&f1).unwrap();
+    let id1_file =
+        file_identity_from_file(&opened1, &opened1.metadata().unwrap()).expect("file identity");
+    assert_eq!(id1_path, id1_file);
+    assert_ne!(id1_path, id2_path);
+
+    let (sources, _) = scan(&[f1.clone(), folder.clone()], &AtomicBool::new(false)).unwrap();
+    let file_sources: Vec<_> = sources.iter().filter(|s| !s.entry.dir).collect();
+    assert_eq!(file_sources.len(), 2);
+    assert_eq!(file_sources[0].file_id, Some(id1_path));
+    assert_eq!(file_sources[1].file_id, Some(id2_path));
+}
+
+#[test]
+fn folder_resume_corruption_removes_all_subsequent_files() {
+    let _env = super::test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("docs");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("1.txt"), b"first").unwrap();
+    fs::write(src_dir.join("2.txt"), b"second").unwrap();
+    fs::write(src_dir.join("3.bin"), data(400_000)).unwrap();
+
+    let dest = dir.path().join("recv");
+    let sender = shared(dir.path());
+    let receiver = trusting(&dest, &sender);
+
+    let (sources, _) = scan(std::slice::from_ref(&src_dir), &AtomicBool::new(false)).unwrap();
+    let key = batch_key(&sources);
+    let entries: Vec<Entry> = sources.iter().map(|s| s.entry.clone()).collect();
+
+    // Simulate that 1.txt and 2.txt were previously saved, and 3.bin was partial.
+    let saved_folder = dest.join("docs");
+    fs::create_dir_all(&saved_folder).unwrap();
+    let saved_1 = saved_folder.join("1.txt");
+    let saved_2 = saved_folder.join("2.txt");
+    // 1.txt is tampered (same length, wrong bytes), while 2.txt is intact on disk.
+    fs::write(&saved_1, b"WRONG").unwrap();
+    fs::write(&saved_2, b"second").unwrap();
+    let hash_1 = to_hex(&Sha256::digest(b"first"));
+    let hash_2 = to_hex(&Sha256::digest(b"second"));
+    let part = resume::part_path(&saved_folder, &key);
+    fs::write(&part, &data(400_000)[..10_000]).unwrap();
+    resume::save(
+        &key,
+        &resume::State {
+            sender: sender.id(),
+            entries: entries_hash(&entries),
+            root: dest.clone(),
+            files_done: 2,
+            folders: vec![("docs".into(), saved_folder.clone())],
+            saved: vec![saved_folder.clone()],
+            file_hashes: vec![hash_1, hash_2],
+            file_paths: vec![saved_1.clone(), saved_2.clone()],
+            part: Some(part.clone()),
+        },
+    );
+
+    let (addr, h) = one_server(receiver.clone());
+    let t = send_now(&sender, addr, files(&[&src_dir]));
+    assert_eq!(t.stage, Stage::Done, "{}", t.detail);
+    assert!(h.join().unwrap());
+    assert!(!part.exists());
+    assert_eq!(fs::read(&saved_1).unwrap(), b"first");
+    assert_eq!(fs::read(&saved_2).unwrap(), b"second");
+    assert_eq!(
+        fs::read(saved_folder.join("3.bin")).unwrap(),
+        data(400_000)
+    );
+}
+
+#[test]
+fn legacy_resume_state_without_hashes_starts_over_cleanly() {
+    let _env = super::test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("pack");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("a.txt"), b"alpha").unwrap();
+    fs::write(src_dir.join("b.txt"), b"beta").unwrap();
+
+    let dest = dir.path().join("recv");
+    let saved_folder = dest.join("pack");
+    fs::create_dir_all(&saved_folder).unwrap();
+    fs::write(saved_folder.join("a.txt"), b"stale").unwrap();
+
+    let sender = shared(dir.path());
+    let receiver = trusting(&dest, &sender);
+    let (sources, _) = scan(std::slice::from_ref(&src_dir), &AtomicBool::new(false)).unwrap();
+    let key = batch_key(&sources);
+    let entries: Vec<Entry> = sources.iter().map(|s| s.entry.clone()).collect();
+    // Legacy state: files_done = 1, folders present, but no file_hashes/file_paths.
+    resume::save(
+        &key,
+        &resume::State {
+            sender: sender.id(),
+            entries: entries_hash(&entries),
+            root: dest.clone(),
+            files_done: 1,
+            folders: vec![("pack".into(), saved_folder.clone())],
+            saved: vec![saved_folder.clone()],
+            file_hashes: vec![],
+            file_paths: vec![],
+            part: None,
+        },
+    );
+
+    let (addr, h) = one_server(receiver.clone());
+    let t = send_now(&sender, addr, files(&[&src_dir]));
+    assert_eq!(t.stage, Stage::Done, "{}", t.detail);
+    assert!(h.join().unwrap());
+    // Old folder is left untouched and new folder is created as "pack (2)".
+    assert_eq!(fs::read(saved_folder.join("a.txt")).unwrap(), b"stale");
+    assert_eq!(fs::read(dest.join("pack (2)/a.txt")).unwrap(), b"alpha");
+    assert_eq!(fs::read(dest.join("pack (2)/b.txt")).unwrap(), b"beta");
+}
+
+#[test]
+fn declining_a_resumed_batch_does_not_touch_disk() {
+    let _env = super::test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("recv");
+    fs::create_dir_all(&dest).unwrap();
+    let src = dir.path().join("doc.txt");
+    fs::write(&src, b"hello").unwrap();
+
+    let sender = shared(dir.path());
+    let receiver = shared(&dest); // untrusted -> asks before accepting
+    let (sources, _) = scan(std::slice::from_ref(&src), &AtomicBool::new(false)).unwrap();
+    let key = batch_key(&sources);
+    let entries: Vec<Entry> = sources.iter().map(|s| s.entry.clone()).collect();
+    let saved = dest.join("doc.txt");
+    // Tampered local file that settle_resume would delete if called before decision.
+    fs::write(&saved, b"KEEP!").unwrap();
+    resume::save(
+        &key,
+        &resume::State {
+            sender: sender.id(),
+            entries: entries_hash(&entries),
+            root: dest.clone(),
+            files_done: 1,
+            folders: vec![],
+            saved: vec![saved.clone()],
+            file_hashes: vec![to_hex(&Sha256::digest(b"hello"))],
+            file_paths: vec![saved.clone()],
+            part: None,
+        },
+    );
+
+    let (addr, h) = one_server(receiver.clone());
+    let id = start(&sender, addr, files(&[&src]));
+    wait_for(|| !receiver.requests.lock().unwrap().is_empty());
+    // While waiting for decision, tampered file must still be untouched.
+    assert_eq!(fs::read(&saved).unwrap(), b"KEEP!");
+    receiver.requests.lock().unwrap()[0]
+        .decision
+        .send(Answer {
+            accept: false,
+            trust: false,
+        })
+        .unwrap();
+    assert_eq!(finish(&sender, id).stage, Stage::Declined);
+    assert!(!h.join().unwrap());
+    // Declining must neither delete the file nor clear the resume state.
+    assert_eq!(fs::read(&saved).unwrap(), b"KEEP!");
+    assert!(resume::load(&key).is_some());
+    resume::clear(&key);
+}
+
+#[test]
+fn remaining_bytes_deducts_completed_files_and_partial_offset() {
+    let entries = vec![
+        Entry {
+            path: "dir".into(),
+            size: 0,
+            dir: true,
+        },
+        file("dir/a.bin", 50_000),
+        file("dir/b.bin", 50_000),
+    ];
+    assert_eq!(remaining_bytes(&entries, 0, 0), 100_000);
+    assert_eq!(remaining_bytes(&entries, 1, 0), 50_000);
+    assert_eq!(remaining_bytes(&entries, 1, 40_000), 10_000);
+    assert_eq!(remaining_bytes(&entries, 2, 0), 0);
+}
+
+#[test]
+fn bidi_only_text_is_rejected() {
+    let _env = super::test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let receiver = shared(&dir.path().join("recv"));
+    let (addr, h) = one_server(receiver.clone());
+    let stream = TcpStream::connect(addr).unwrap();
+    configure(&stream, Duration::from_secs(5)).unwrap();
+    let me = About {
+        name: "测试".into(),
+        platform: Platform::Other,
+    };
+    let (mut ch, _) = wire::connect(stream, &Identity::generate(), &me).unwrap();
+    ch.send_json(&Offer::Text {
+        text: "\u{202e} \u{200f}\u{2066}".into(),
+    })
+    .unwrap();
+    let reply: Reply = ch.recv_json(4096).unwrap();
+    assert!(!reply.accept);
+    assert!(!h.join().unwrap());
+    assert!(receiver.requests.lock().unwrap().is_empty());
+    assert!(receiver.messages.lock().unwrap().is_empty());
+}
+
+#[test]
+fn manual_ip_pin_blocks_mismatched_retry_even_with_empty_target_id() {
+    let _env = super::test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("f.txt");
+    fs::write(&src, b"data").unwrap();
+    let sender = shared(dir.path());
+    let receiver_a = trusting(&dir.path().join("recv-a"), &sender);
+    let (addr_a, h_a) = one_server(receiver_a.clone());
+    let first = send_now(&sender, addr_a, files(&[&src]));
+    assert_eq!(first.stage, Stage::Done, "{}", first.detail);
+    assert!(h_a.join().unwrap());
+    assert_eq!(sender.pinned_id(addr_a.ip()), receiver_a.id());
+    // Verified peer ID is also recorded on Transfer::target for retries.
+    assert_eq!(first.target.unwrap().1, receiver_a.id());
+
+    // Another device with a different key now listens on the same IP.
+    let receiver_b = trusting(&dir.path().join("recv-b"), &sender);
+    let (addr_b, _h_b) = one_server(receiver_b);
+    assert_eq!(addr_b.ip(), addr_a.ip());
+    // Retry with an empty target.id must still enforce the pinned ID.
+    let second = send_now(&sender, addr_b, files(&[&src]));
+    assert_eq!(second.stage, Stage::Failed);
+    assert!(second.detail.contains("设备身份"), "{}", second.detail);
+    assert_eq!(sender.pinned_id(addr_a.ip()), receiver_a.id());
+}
+
+#[test]
+fn probe_deadline_cuts_off_slow_tarpit_peer() {
+    let _env = super::test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let asker = shared(dir.path());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tarpit = thread::spawn(move || {
+        let Ok((mut s, _)) = listener.accept() else {
+            return;
+        };
+        for b in b"LANT/2\r\n" {
+            if s.write_all(&[*b]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        thread::sleep(Duration::from_secs(2));
+    });
+    let start = Instant::now();
+    let result = crate::discovery::test_probe_id_within(
+        &asker,
+        addr,
+        &"cd".repeat(32),
+        Duration::from_millis(250),
+    );
+    assert!(result.is_none());
+    assert!(
+        start.elapsed() < Duration::from_millis(1200),
+        "probe took too long: {:?}",
+        start.elapsed()
+    );
+    let _ = tarpit.join();
+}
+
+#[test]
+fn expired_peers_are_pruned_before_enforcing_peer_caps() {
+    let _env = super::test_env();
+    let s = shared(Path::new("prune-cap"));
+    let ip: IpAddr = "192.168.9.9".parse().unwrap();
+    {
+        let mut peers = s.peers.lock().unwrap();
+        for i in 0..8 {
+            peers.push(Peer {
+                id: format!("{i:064x}"),
+                name: format!("old-{i}"),
+                platform: Platform::Other,
+                address: SocketAddr::new(ip, PORT),
+                seen: Instant::now() - Duration::from_secs(20),
+            });
+        }
+    }
+    let fresh_id = "f".repeat(64);
+    crate::discovery::test_insert(&s, &fresh_id, ip);
+    let peers = s.peers.lock().unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].id, fresh_id);
+}
+
+#[test]
+fn summarize_normalizes_top_folder_unicode_keys() {
+    let items = summarize(&[
+        file("caf\u{00e9}/a.txt", 10),
+        file("cafe\u{0301}/b.txt", 20),
+    ]);
+    assert_eq!(items.len(), 1);
+    assert!(items[0].dir);
+    assert_eq!(items[0].files, 2);
+    assert_eq!(items[0].size, 30);
 }

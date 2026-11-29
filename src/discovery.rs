@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, UdpSocket},
     sync::{atomic::Ordering, mpsc, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -48,6 +48,12 @@ struct Beacon {
 const MAX_PEERS: usize = 64;
 /// New devices one source address may add. Refreshes of a known id do not count.
 const MAX_PEERS_PER_IP: usize = 8;
+/// Concurrent TCP verification workers.
+const PROBE_WORKERS: usize = 4;
+/// Maximum in-flight probes for a single source IP so one host cannot fill the pool.
+const MAX_IN_FLIGHT_PER_IP: usize = 2;
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(3);
 
 /// Tests that only exercise the UDP list set this and skip the TCP handshake.
 #[cfg(test)]
@@ -66,46 +72,80 @@ fn in_flight() -> &'static Mutex<HashSet<(IpAddr, String)>> {
     IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+struct InFlightGuard(IpAddr, String);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        in_flight().lock().unwrap().remove(&(self.0, self.1.clone()));
+    }
+}
+
 fn ensure_probes() -> &'static mpsc::SyncSender<Probe> {
     PROBES.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel::<Probe>(32);
-        std::thread::Builder::new()
-            .name("lan-probe".into())
-            .spawn(move || {
-                for job in rx {
-                    let key = (job.from, job.beacon.id.clone());
-                    if probe_id(
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..PROBE_WORKERS {
+            let rx = rx.clone();
+            std::thread::Builder::new()
+                .name(format!("lan-probe-{i}"))
+                .spawn(move || loop {
+                    let job = {
+                        let guard = rx.lock().unwrap();
+                        guard.recv()
+                    };
+                    let Ok(job) = job else {
+                        break;
+                    };
+                    let _guard = InFlightGuard(job.from, job.beacon.id.clone());
+                    if let Some(about) = probe_id(
                         &job.shared,
                         SocketAddr::new(job.from, job.beacon.port),
                         &job.beacon.id,
                     ) {
-                        upsert(&job.shared, &job.beacon, job.from);
+                        upsert(&job.shared, &job.beacon, Some(&about), job.from);
                     }
-                    in_flight().lock().unwrap().remove(&key);
-                }
-            })
-            .expect("probe thread");
+                })
+                .expect("probe thread");
+        }
         tx
     })
 }
 
-/// True when `addr` completes a Noise handshake as `expect`.
-pub fn probe_id(shared: &Shared, addr: SocketAddr, expect: &str) -> bool {
+/// Returns the Noise-authenticated [`About`] when `addr` completes a handshake
+/// proving possession of `expect`, bounded by [`PROBE_HANDSHAKE_DEADLINE`].
+pub fn probe_id(shared: &Shared, addr: SocketAddr, expect: &str) -> Option<About> {
+    probe_id_within(shared, addr, expect, PROBE_HANDSHAKE_DEADLINE)
+}
+
+fn probe_id_within(
+    shared: &Shared,
+    addr: SocketAddr,
+    expect: &str,
+    deadline: Duration,
+) -> Option<About> {
     if addr.port() == 0 || expect.len() != 64 {
-        return false;
+        return None;
     }
-    let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let connect_timeout = PROBE_CONNECT_TIMEOUT.min(deadline);
+    let stream = TcpStream::connect_timeout(&addr, connect_timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(deadline));
+    let _ = stream.set_write_timeout(Some(deadline));
+    let watch = stream.try_clone().ok()?;
+    let (done, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if rx.recv_timeout(deadline) == Err(mpsc::RecvTimeoutError::Timeout) {
+            let _ = watch.shutdown(Shutdown::Both);
+        }
+    });
     let me = About {
         name: shared.settings.lock().unwrap().name.clone(),
         platform: Platform::this(),
     };
-    match wire::connect(stream, &shared.identity, &me) {
-        Ok((_, remote)) => remote.id == expect,
-        Err(_) => false,
+    let result = wire::connect(stream, &shared.identity, &me);
+    drop(done);
+    match result {
+        Ok((_, remote)) if remote.id == expect => Some(remote.about),
+        _ => None,
     }
 }
 
@@ -116,9 +156,14 @@ fn enqueue_probe(shared: &Arc<Shared>, beacon: &Beacon, from: IpAddr) {
     let key = (from, beacon.id.clone());
     {
         let mut flying = in_flight().lock().unwrap();
-        if !flying.insert(key) {
+        if flying.contains(&key) {
             return;
         }
+        let per_ip = flying.iter().filter(|(ip, _)| *ip == from).count();
+        if per_ip >= MAX_IN_FLIGHT_PER_IP {
+            return;
+        }
+        flying.insert(key);
     }
     if ensure_probes()
         .try_send(Probe {
@@ -313,7 +358,7 @@ fn listen(socket: UdpSocket, shared: Arc<Shared>) {
                     // the packet comes from the address we already verified.
                     remove_from(&shared, &b.id, from.ip());
                 } else if verified_here(&shared, &b, from.ip()) || trust_beacons() {
-                    upsert(&shared, &b, from.ip());
+                    upsert(&shared, &b, None, from.ip());
                 } else {
                     enqueue_probe(&shared, &b, from.ip());
                 }
@@ -337,28 +382,38 @@ fn verified_here(shared: &Shared, b: &Beacon, ip: IpAddr) -> bool {
         .any(|p| p.id == b.id && p.address == address)
 }
 
-fn upsert(shared: &Shared, b: &Beacon, ip: IpAddr) {
+fn upsert(shared: &Shared, b: &Beacon, verified: Option<&About>, ip: IpAddr) {
     let address = SocketAddr::new(ip, b.port);
-    let name = clean_name(&b.name);
+    let (name, platform) = match verified {
+        Some(about) => (clean_name(&about.name), about.platform),
+        None => (clean_name(&b.name), b.platform),
+    };
     let mut peers = shared.peers.lock().unwrap();
+    let before_prune = peers.len();
+    peers.retain(|p| p.seen.elapsed() < EXPIRY);
+    let pruned = peers.len() != before_prune;
     let changed = match peers.iter_mut().find(|p| p.id == b.id) {
         Some(p) => {
-            let changed = p.name != name || p.address != address || p.platform != b.platform;
+            let changed = p.name != name || p.address != address || p.platform != platform;
             p.name = name;
             p.address = address;
-            p.platform = b.platform;
+            p.platform = platform;
             p.seen = Instant::now();
             changed
         }
         None => {
             let from_here = peers.iter().filter(|p| p.address.ip() == ip).count();
             if peers.len() >= MAX_PEERS || from_here >= MAX_PEERS_PER_IP {
+                if pruned {
+                    drop(peers);
+                    shared.wake();
+                }
                 return;
             }
             peers.push(Peer {
                 id: b.id.clone(),
                 name,
-                platform: b.platform,
+                platform,
                 address,
                 seen: Instant::now(),
             });
@@ -366,7 +421,7 @@ fn upsert(shared: &Shared, b: &Beacon, ip: IpAddr) {
         }
     };
     drop(peers);
-    if changed {
+    if pruned || changed {
         shared.wake();
     }
 }
@@ -427,6 +482,16 @@ pub fn test_bye(shared: &Shared, id: &str, from: IpAddr) {
 }
 
 #[cfg(test)]
+pub fn test_probe_id_within(
+    shared: &Shared,
+    addr: SocketAddr,
+    expect: &str,
+    deadline: Duration,
+) -> Option<About> {
+    probe_id_within(shared, addr, expect, deadline)
+}
+
+#[cfg(test)]
 pub fn test_insert(shared: &Shared, id: &str, ip: IpAddr) {
     let beacon = Beacon {
         p: PROTOCOL.into(),
@@ -437,5 +502,5 @@ pub fn test_insert(shared: &Shared, id: &str, ip: IpAddr) {
         port: PORT,
         receiving: true,
     };
-    upsert(shared, &beacon, ip);
+    upsert(shared, &beacon, None, ip);
 }

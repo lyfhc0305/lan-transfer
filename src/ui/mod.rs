@@ -675,6 +675,23 @@ pub(crate) fn open_folder(path: &Path) -> std::io::Result<()> {
     open::that_detached(path)
 }
 
+#[cfg(windows)]
+fn explorer_select_arg(path: &Path) -> std::io::Result<std::ffi::OsString> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let mut wide: Vec<u16> = "/select,\"".encode_utf16().collect();
+    for u in path.as_os_str().encode_wide() {
+        if matches!(u, 0 | 0x0A | 0x0D | 0x22) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "路径包含不支持的字符",
+            ));
+        }
+        wide.push(if u == b'/' as u16 { b'\\' as u16 } else { u });
+    }
+    wide.push(b'"' as u16);
+    Ok(std::ffi::OsString::from_wide(&wide))
+}
+
 /// Show a file selected in Finder / Explorer.
 fn reveal(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
@@ -687,12 +704,10 @@ fn reveal(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        let select = explorer_select_arg(path)?;
         std::process::Command::new("explorer.exe")
-            .arg({
-                let mut select = std::ffi::OsString::from("/select,");
-                select.push(path.as_os_str());
-                select
-            })
+            .raw_arg(select)
             .spawn()
             .map(|_| ())
     }
@@ -810,7 +825,14 @@ impl App {
         if open && self.page == Page::Home {
             self.pick_files();
         }
-        if escape && self.page != Page::Home && !self.address_dialog.open {
+        if escape
+            && self.page != Page::Home
+            && !self.address_dialog.open
+            && self.trust_ask.is_none()
+            && !self.exit_confirm
+            && self.shared.requests.lock().unwrap().is_empty()
+            && self.shared.messages.lock().unwrap().is_empty()
+        {
             self.page = Page::Home;
         }
     }
@@ -1185,5 +1207,57 @@ mod tests {
     fn short_text_helpers() {
         assert_eq!(ellipsize("abcdef", 4), "abc…");
         assert_eq!(ellipsize("abc", 4), "abc");
+    }
+
+    #[test]
+    fn pinned_manual_tile_is_not_replaced_by_mismatched_peer() {
+        let _env = crate::network::test_env();
+        let folder = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        configure(&ctx);
+        let shared = Shared::new(
+            Settings {
+                folder: folder.path().into(),
+                name: "测试".into(),
+                ..Settings::default()
+            },
+            ctx.clone(),
+        );
+        let addr: SocketAddr = format!("192.168.1.50:{PORT}").parse().unwrap();
+        let id_a = "a".repeat(64);
+        let id_b = "b".repeat(64);
+        shared.pin_address(addr.ip(), &id_a);
+        shared.peers.lock().unwrap().push(Peer {
+            id: id_b.clone(),
+            name: "测试".into(),
+            platform: Platform::Windows,
+            address: addr,
+            seen: Instant::now(),
+        });
+        let mut app = App::new(shared.clone(), Arc::new(AtomicBool::new(false)), None, None);
+        app.manual.push(Manual { address: addr });
+        let manual_key = format!("ip:{addr}");
+        app.selected = Some(manual_key.clone());
+
+        frame(&ctx, &mut app, egui::Theme::Light, vec2(460., 660.));
+        assert_eq!(app.selected.as_deref(), Some(manual_key.as_str()));
+        let target = app.selected_target().expect("manual target kept");
+        assert_eq!(target.id, id_a);
+
+        // Once the real device with the matching ID answers, selection upgrades to it.
+        shared.peers.lock().unwrap()[0].id = id_a.clone();
+        frame(&ctx, &mut app, egui::Theme::Light, vec2(460., 660.));
+        assert_eq!(app.selected.as_deref(), Some(id_a.as_str()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explorer_select_arg_handles_spaces_and_rejects_quotes() {
+        let arg = explorer_select_arg(Path::new("C:/Users/me/报告 (2).pdf")).unwrap();
+        assert_eq!(arg, r#"/select,"C:\Users\me\报告 (2).pdf""#);
+        let comma = explorer_select_arg(Path::new(r"C:\a, b\c.txt")).unwrap();
+        assert_eq!(comma, r#"/select,"C:\a, b\c.txt""#);
+        assert!(explorer_select_arg(Path::new("C:\\bad\"name.txt")).is_err());
+        assert!(explorer_select_arg(Path::new("C:\\bad\nname.txt")).is_err());
     }
 }

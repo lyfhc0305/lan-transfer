@@ -71,6 +71,9 @@ pub fn save(key: &str, state: &State) {
     if !valid_key(key) {
         return;
     }
+    if load(key).is_some_and(|existing| existing.sender != state.sender) {
+        return;
+    }
     let _ = fs::create_dir_all(dir());
     if let Ok(data) = serde_json::to_vec(state) {
         let _ = fs::write(path(key), data);
@@ -86,6 +89,13 @@ pub fn clear(key: &str) {
         let _ = fs::remove_file(part);
     }
     let _ = fs::remove_file(path(key));
+}
+
+/// Forget a batch only when it belongs to `sender`.
+pub fn clear_for(sender: &str, key: &str) {
+    if load(key).is_some_and(|s| s.sender == sender) {
+        clear(key);
+    }
 }
 
 /// Remove batches not continued within a week.
@@ -107,15 +117,16 @@ pub fn expire() {
     }
 }
 
-fn busy_set() -> &'static Mutex<HashSet<String>> {
-    static BUSY: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+fn busy_set() -> &'static Mutex<HashSet<(String, String)>> {
+    static BUSY: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
     BUSY.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Held while one batch key is being received, so a second connection cannot
-/// append to the same partial file.
+/// Held while one `(sender, batch key)` is being received, so a second
+/// connection from the same sender cannot append to the same partial file,
+/// and another sender cannot block it by guessing the key.
 pub struct Busy {
-    key: String,
+    key: (String, String),
 }
 
 impl Drop for Busy {
@@ -124,12 +135,11 @@ impl Drop for Busy {
     }
 }
 
-pub fn try_busy(key: &str) -> Option<Busy> {
+pub fn try_busy(sender: &str, key: &str) -> Option<Busy> {
+    let pair = (sender.to_owned(), key.to_owned());
     let mut busy = busy_set().lock().unwrap();
-    if !busy.insert(key.to_owned()) {
+    if !busy.insert(pair.clone()) {
         return None;
     }
-    Some(Busy {
-        key: key.to_owned(),
-    })
+    Some(Busy { key: pair })
 }

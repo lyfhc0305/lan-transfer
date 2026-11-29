@@ -249,9 +249,12 @@ impl App {
         let Some(t) = self.shared.transfer(id) else {
             return;
         };
-        let Some((address, device)) = t.target.clone() else {
+        let Some((address, mut device)) = t.target.clone() else {
             return;
         };
+        if device.is_empty() {
+            device = self.shared.pinned_id(address.ip());
+        }
         let payload = match &t.text {
             Some(text) => Payload::Text(text.clone()),
             None => Payload::Files(t.sources.clone()),

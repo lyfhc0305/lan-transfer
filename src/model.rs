@@ -209,7 +209,7 @@ pub fn from_hex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Short, human-comparable form of a device ID, e.g. "7F3A 91C2 D04B".
+/// Short, human-comparable form of a device ID, e.g. "7F3A 91C2 D04B E810".
 pub fn fingerprint(id: &str) -> String {
     // Hash the raw public key, not its hex spelling, and show 8 bytes.
     // 48 bits was short enough to grind; 64 bits is what a person can still
@@ -865,28 +865,18 @@ pub fn ago(t: SystemTime) -> String {
 }
 
 /// Ask the OS to reclaim unused working-set pages (such as the GPU driver's
-/// one-time shader compiler and unreferenced font tables) after startup or
-/// when hiding to the tray.
+/// one-time shader compiler and unreferenced font tables) when hiding to the
+/// tray.
 pub fn trim_memory() {
     #[cfg(all(windows, not(test)))]
     win32::trim_memory();
-}
-
-/// Record that the UI just rendered a frame so working-set pages faulted in
-/// by `SwapBuffers` during interactive mouse/keyboard input are reclaimed
-/// once the interface settles back to idle.
-#[allow(dead_code)] // kept so the Windows trimmer can be wired back without
-// resurrecting the per-frame working-set flush.
-pub fn note_ui_frame() {
-    #[cfg(all(windows, not(test)))]
-    win32::note_ui_frame();
 }
 
 #[cfg(windows)]
 mod win32 {
     use std::{
         sync::{
-            atomic::{AtomicBool, AtomicU64, Ordering},
+            atomic::{AtomicBool, Ordering},
             OnceLock,
         },
         thread::Thread,
@@ -901,12 +891,10 @@ mod win32 {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> isize;
-        fn GetTickCount64() -> u64;
         fn K32EmptyWorkingSet(process: isize) -> i32;
     }
     const SW_SHOW: i32 = 5;
     static SHORT_DUE: AtomicBool = AtomicBool::new(false);
-    static LAST_FRAME_MS: AtomicU64 = AtomicU64::new(0);
     static TRIMMER: OnceLock<Thread> = OnceLock::new();
 
     pub fn show(hwnd: isize) {
@@ -945,28 +933,9 @@ mod win32 {
         // DLLs and faults several megabytes back into the working set.
         loop {
             std::thread::park();
-            loop {
-                if SHORT_DUE.swap(false, Ordering::AcqRel) {
-                    std::thread::sleep(Duration::from_millis(220));
-                    trim_now();
-                }
-                let last = LAST_FRAME_MS.load(Ordering::Relaxed);
-                if last == 0 {
-                    break;
-                }
-                let now = unsafe { GetTickCount64() };
-                let elapsed = now.saturating_sub(last);
-                if elapsed < 900 {
-                    std::thread::sleep(Duration::from_millis(900 - elapsed));
-                    continue;
-                }
-                LAST_FRAME_MS.store(0, Ordering::Relaxed);
+            while SHORT_DUE.swap(false, Ordering::AcqRel) {
+                std::thread::sleep(Duration::from_millis(220));
                 trim_now();
-                if !SHORT_DUE.load(Ordering::Acquire)
-                    && LAST_FRAME_MS.load(Ordering::Acquire) == 0
-                {
-                    break;
-                }
             }
         }
     }
@@ -975,14 +944,5 @@ mod win32 {
         trim_now();
         SHORT_DUE.store(true, Ordering::Release);
         wake_trimmer();
-    }
-    #[cfg_attr(test, allow(dead_code))]
-    pub fn note_ui_frame() {
-        // SAFETY: GetTickCount64 reads KUSER_SHARED_DATA and cannot fail.
-        let now = unsafe { GetTickCount64() };
-        let prev = LAST_FRAME_MS.swap(now, Ordering::Relaxed);
-        if prev == 0 {
-            wake_trimmer();
-        }
     }
 }

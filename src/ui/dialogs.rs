@@ -22,8 +22,22 @@ fn dialog_width(ctx: &Context, preferred: f32) -> f32 {
     preferred.min(ctx.screen_rect().width() - 2. * PAD - 40.)
 }
 
-/// Find the first http(s) link in a text. Links end at a space or at the
-/// first non-ASCII character (Chinese punctuation right after a link).
+const REQUEST_TEXT_PREVIEW_CHARS: usize = 1500;
+
+fn preview_text(text: &str, max_chars: usize) -> (String, Option<usize>) {
+    let total = text.chars().count();
+    if total <= max_chars {
+        (text.to_owned(), None)
+    } else {
+        let mut s: String = text.chars().take(max_chars).collect();
+        s.push('…');
+        (s, Some(total))
+    }
+}
+
+/// Find the first http(s) link in a text. Links end at a space, control
+/// character, or at the first non-ASCII character (Chinese punctuation right
+/// after a link).
 fn first_link(text: &str) -> Option<&str> {
     let start = ["https://", "http://"]
         .iter()
@@ -31,7 +45,12 @@ fn first_link(text: &str) -> Option<&str> {
         .min()?;
     let rest = &text[start..];
     let end = rest
-        .find(|c: char| c.is_whitespace() || !c.is_ascii() || "<>\"'()[]{}".contains(c))
+        .find(|c: char| {
+            c.is_whitespace()
+                || c.is_control()
+                || !c.is_ascii()
+                || "<>\"'()[]{}".contains(c)
+        })
         .unwrap_or(rest.len());
     let link = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
     (link.len() > "https://".len()).then_some(link)
@@ -100,10 +119,34 @@ impl App {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 0.;
                         if let Some(text) = &request.text {
-                            ui.add(
-                                egui::Label::new(RichText::new(text).font(body(13.)).color(p.text))
-                                    .wrap(),
-                            );
+                            let (shown_text, truncated_total) =
+                                preview_text(text, REQUEST_TEXT_PREVIEW_CHARS);
+                            ui.add_space(4.);
+                            egui::ScrollArea::vertical()
+                                .id_salt(("request-text", request.id))
+                                .max_height(180.)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&shown_text)
+                                                .font(body(13.))
+                                                .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            if let Some(total) = truncated_total {
+                                ui.add_space(4.);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "仅显示前 {REQUEST_TEXT_PREVIEW_CHARS} 字，还有 {} 字（接收后可查看）",
+                                        total - REQUEST_TEXT_PREVIEW_CHARS
+                                    ))
+                                    .font(body(11.5))
+                                    .color(p.muted),
+                                );
+                            }
+                            ui.add_space(4.);
                         }
                         let shown = request.items.len().min(4);
                         for item in &request.items[..shown] {
@@ -202,7 +245,7 @@ impl App {
         let width = dialog_width(ctx, 360.);
         let mut close = false;
         let mut accept = false;
-        Modal::new(Id::new("trust-device"))
+        let response = Modal::new(Id::new("trust-device"))
             .backdrop_color(p.backdrop)
             .frame(dialog_frame(p))
             .show(ctx, |ui| {
@@ -260,7 +303,7 @@ impl App {
                 &ask.address,
             );
             self.trust_ask = None;
-        } else if close {
+        } else if close || response.should_close() {
             self.trust_ask = None;
         }
     }
@@ -528,5 +571,19 @@ mod tests {
             Some("https://meeting.example.com/j/8842")
         );
         assert_eq!(super::first_link("see http://a.b/c."), Some("http://a.b/c"));
+        assert_eq!(
+            super::first_link("https://example.com/a\x1b[31m"),
+            Some("https://example.com/a")
+        );
+    }
+
+    #[test]
+    fn request_text_preview_is_truncated() {
+        let short = "hello";
+        assert_eq!(super::preview_text(short, 10), ("hello".to_owned(), None));
+        let long = "a".repeat(20);
+        let (shown, total) = super::preview_text(&long, 10);
+        assert_eq!(shown, format!("{}…", "a".repeat(10)));
+        assert_eq!(total, Some(20));
     }
 }
