@@ -85,6 +85,17 @@ impl App {
                 }
             }
             widgets::separator(ui);
+            let mut lan_only = settings.lan_only;
+            if widgets::toggle_row(
+                ui,
+                &mut lan_only,
+                "只接受局域网",
+                Some("拒绝公网地址。虚拟局域网（100.64.x）仍然可以连接"),
+                true,
+            ) {
+                self.change_settings(|s| s.lan_only = lan_only);
+            }
+            widgets::separator(ui);
             let mut only = settings.trusted_only;
             if widgets::toggle_row(
                 ui,

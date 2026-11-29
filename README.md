@@ -29,7 +29,7 @@ Mac 菜单栏 / Windows 系统托盘中的局域网文件互传工具。
 
 ## 协议
 
-- **发现**：UDP 45873。启动及手动刷新时进行约 3 秒扫描，每秒向各网卡的广播地址、255.255.255.255、已信任设备的上次地址和手动输入的地址发送一轮 `hello`，收到的一方以 `reply` 回应；扫描时清理 10 秒未响应的设备，退出或关闭接收时发送 `bye` 并立即移除对方。空闲时只监听，不周期广播。
+- **发现**：UDP 45873。启动及手动刷新时进行约 3 秒扫描。收到的设备要先完成一次和列表里相同的加密握手才会出现。退出或关闭接收时发送 `bye`；只有来自该设备当前地址的 `bye` 会立刻移除它。空闲时只监听，不周期广播。列表最多 64 台。
 - **传输**：TCP 45873，一个连接传一批。握手为 Noise XX（X25519 / ChaCha20-Poly1305 / SHA-256），双方证明各自的设备密钥（公钥即设备 ID），每个连接使用新的会话密钥。之后：发送方 `Offer`（全部条目或文字）→ 接收方 `Reply`（未信任时先询问用户）→ 按顺序逐个文件发送数据帧和 SHA-256 → 接收方 `Receipt`。
 - 接收方先完整校验条目（路径穿越、Windows 保留名与非法字符、方向控制字符、大小写重复、文件与文件夹冲突、数量与大小上限）再写盘；文件先写临时文件，校验通过后以不覆盖方式落盘，顶层重名时编号。
 - 首次连接为“首次信任”模型：未信任设备的请求需要用户确认，确认框显示对方指纹，可与对方设置页的本机指纹核对。
@@ -66,7 +66,7 @@ python3 scripts/build_release.py
 
 ## 测试
 
-`cargo test --release -- --test-threads=1`，共 24 项，说明见 `tests/README.md`。
+`cargo test --locked -- --test-threads=1`。测试共用一把锁，并行跑也不会写到同一个设置目录。说明见 `tests/README.md`。
 
 Linux 仅用于开发和测试：`Cargo.toml` 为 Linux 打开 eframe 的 X11 支持，Linux 版不显示托盘。截图用演示数据：`cargo build --release --features demo` 后以 `LAN_TRANSFER_DEMO=<场景>`（home、busy、text、transfers、settings、request、message、address、exit、toast、empty）和 `LAN_TRANSFER_THEME=dark` 启动；演示模式不收发任何数据。`LAN_TRANSFER_CONFIG_DIR` 可指定独立的设置目录。
 

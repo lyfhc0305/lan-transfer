@@ -10,14 +10,14 @@
 use crate::{
     model::*,
     resume,
-    wire::{self, fail, About, Error, Remote, Result, Secure},
+    wire::{self, fail, strip_direction, About, Error, Remote, Result, Secure},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
@@ -25,8 +25,9 @@ use std::{
         mpsc::{self, RecvTimeoutError},
         Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
+use unicode_normalization::UnicodeNormalization;
 
 /// Plaintext bytes per data frame.
 const CHUNK: usize = 64_000;
@@ -42,6 +43,10 @@ const MAX_CONNECTIONS: usize = 8;
 const MAX_PER_ADDRESS: usize = 4;
 /// Time a new connection has to finish the handshake and send its request.
 const GREETING_TIMEOUT: Duration = Duration::from_secs(20);
+/// Hard stop for one batch. Trusted devices are asked again above [`CONFIRM_BATCH`].
+const MAX_BATCH: u64 = 1024 * 1024 * 1024 * 1024;
+const CONFIRM_BATCH: u64 = 100 * 1024 * 1024 * 1024;
+const MAX_MESSAGES: usize = 8;
 
 /// One file or folder in a batch.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -209,7 +214,34 @@ fn numbered(name: &str, n: usize, dir: bool) -> String {
 }
 
 fn native(relative: &str) -> PathBuf {
-    relative.split('/').collect()
+    relative
+        .split('/')
+        .map(|part| part.nfc().collect::<String>())
+        .collect()
+}
+
+/// Case-folded NFC form, so macOS does not treat one file as two.
+fn path_key(path: &str) -> String {
+    path.split('/')
+        .map(|part| part.nfc().collect::<String>().to_lowercase())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// A local, link-local, loopback or carrier-grade address (overlay VPNs).
+pub fn is_lan(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || {
+                    let o = v.octets();
+                    o[0] == 100 && (64..128).contains(&o[1])
+                }
+        }
+        IpAddr::V6(v) => v.is_loopback() || v.is_unique_local() || v.is_unicast_link_local(),
+    }
 }
 
 /// Check a received list of entries before anything touches the disk.
@@ -224,7 +256,7 @@ fn validate(entries: &[Entry]) -> Result<()> {
     let mut files = HashSet::new();
     let mut total: u64 = 0;
     for e in entries {
-        let parts: Vec<&str> = e.path.split('/').collect();
+        let parts: Vec<String> = e.path.split('/').map(|p| p.nfc().collect()).collect();
         if e.path.len() > MAX_PATH_BYTES
             || parts.len() > MAX_DEPTH
             || !parts.iter().all(|p| safe_name(p))
@@ -237,8 +269,9 @@ fn validate(entries: &[Entry]) -> Result<()> {
         if e.size > MAX_FILE {
             return Err(fail("单个文件不能超过 100 GB"));
         }
-        // macOS and Windows file systems ignore case.
-        let key = e.path.to_lowercase();
+        // macOS and Windows file systems ignore case, and macOS also
+        // ignores Unicode normalization.
+        let key = path_key(&e.path);
         if !seen.insert(key.clone()) {
             return Err(fail("请求中有重复的文件"));
         }
@@ -251,7 +284,7 @@ fn validate(entries: &[Entry]) -> Result<()> {
     }
     // A file cannot also be the folder of another entry.
     for e in entries {
-        let key = e.path.to_lowercase();
+        let key = path_key(&e.path);
         let mut end = 0;
         while let Some(i) = key[end..].find('/') {
             end += i;
@@ -261,21 +294,25 @@ fn validate(entries: &[Entry]) -> Result<()> {
             end += 1;
         }
     }
+    if total > MAX_BATCH {
+        return Err(fail("一次最多接收 1 TB"));
+    }
     Ok(())
 }
 
 /// Top-level items of a batch with their total size and file count.
 pub fn summarize(entries: &[Entry]) -> Vec<ItemSummary> {
     let mut items: Vec<ItemSummary> = vec![];
-    let mut index: HashMap<&str, usize> = HashMap::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
     for e in entries {
         let (top, nested) = match e.path.split_once('/') {
             Some((top, _)) => (top, true),
             None => (e.path.as_str(), false),
         };
-        let i = *index.entry(top).or_insert_with(|| {
+        let key = path_key(top);
+        let i = *index.entry(key).or_insert_with(|| {
             items.push(ItemSummary {
-                name: top.to_owned(),
+                name: top.nfc().collect(),
                 dir: false,
                 size: 0,
                 files: 0,
@@ -296,6 +333,101 @@ pub fn summarize(entries: &[Entry]) -> Vec<ItemSummary> {
 struct Source {
     entry: Entry,
     path: PathBuf,
+    /// Modification time captured while scanning. A change before the bytes
+    /// are read aborts the send.
+    modified: Option<SystemTime>,
+    /// Device and inode (or volume and file index). Catches a same-sized
+    /// replacement of the file between the scan and the read.
+    file_id: Option<(u64, u64)>,
+}
+
+#[cfg(unix)]
+fn file_identity_unix(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity_handle(file: &File) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct FileTime {
+        dwLowDateTime: u32,
+        dwHighDateTime: u32,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ByHandleFileInformation {
+        dwFileAttributes: u32,
+        ftCreationTime: FileTime,
+        ftLastAccessTime: FileTime,
+        ftLastWriteTime: FileTime,
+        dwVolumeSerialNumber: u32,
+        nFileSizeHigh: u32,
+        nFileSizeLow: u32,
+        nNumberOfLinks: u32,
+        nFileIndexHigh: u32,
+        nFileIndexLow: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut std::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+    // SAFETY: `file.as_raw_handle()` is a valid open handle for the call duration
+    // and `info` points to properly aligned writable memory.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: GetFileInformationByHandle returned non-zero and initialized `info`.
+    let info = unsafe { info.assume_init() };
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+fn file_identity_from_path(path: &Path, meta: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        file_identity_unix(meta)
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        File::open(path).ok().and_then(|f| file_identity_handle(&f))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
+        None
+    }
+}
+
+fn file_identity_from_file(file: &File, meta: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let _ = file;
+        file_identity_unix(meta)
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        file_identity_handle(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, meta);
+        None
+    }
 }
 
 /// List everything to send. Folders are walked; symbolic links, system
@@ -310,12 +442,18 @@ fn scan(paths: &[PathBuf], cancel: &AtomicBool) -> Result<(Vec<Source>, usize)> 
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let meta = fs::metadata(path)
+        let meta = fs::symlink_metadata(path)
             .map_err(|e| fail(format!("无法读取「{shown}」：{}", describe(&e))))?;
+        if meta.file_type().is_symlink() {
+            return Err(fail(format!(
+                "「{shown}」是快捷方式。请选择它指向的文件或文件夹再发送"
+            )));
+        }
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .filter(|n| safe_name(n))
+            .map(|n| n.nfc().collect::<String>())
+            .filter(|n| safe_name(n.as_str()))
             .ok_or_else(|| {
                 fail(format!(
                     "「{shown}」的名称包含 Windows 不支持的字符或过长，请改名后再发送"
@@ -324,7 +462,7 @@ fn scan(paths: &[PathBuf], cancel: &AtomicBool) -> Result<(Vec<Source>, usize)> 
         let mut top = name.to_owned();
         let mut n = 2;
         while !tops.insert(top.to_lowercase()) {
-            top = numbered(name, n, meta.is_dir());
+            top = numbered(&name, n, meta.is_dir());
             n += 1;
         }
         if meta.is_dir() {
@@ -335,6 +473,8 @@ fn scan(paths: &[PathBuf], cancel: &AtomicBool) -> Result<(Vec<Source>, usize)> 
                     dir: true,
                 },
                 path: path.clone(),
+                modified: None,
+                file_id: None,
             });
             walk(path, &top, 2, &mut out, &mut skipped, cancel)?;
         } else if meta.is_file() {
@@ -348,6 +488,8 @@ fn scan(paths: &[PathBuf], cancel: &AtomicBool) -> Result<(Vec<Source>, usize)> 
                     dir: false,
                 },
                 path: path.clone(),
+                modified: meta.modified().ok(),
+                file_id: file_identity_from_path(path, &meta),
             });
         } else {
             skipped += 1;
@@ -387,10 +529,11 @@ fn walk(
     let mut names = HashSet::new();
     for child in children {
         cancelled(cancel)?;
-        let Some(name) = child.file_name().to_str().map(str::to_owned) else {
+        let Some(raw_name) = child.file_name().to_str().map(str::to_owned) else {
             *skipped += 1;
             continue;
         };
+        let name: String = raw_name.nfc().collect();
         if is_junk(&name) {
             continue;
         }
@@ -416,9 +559,12 @@ fn walk(
                     dir: true,
                 },
                 path: child.path(),
+                modified: None,
+                file_id: None,
             });
             walk(&child.path(), &path, depth + 1, out, skipped, cancel)?;
         } else if kind.is_file() {
+            let child_path = child.path();
             match child.metadata() {
                 Ok(m) if m.len() <= MAX_FILE => out.push(Source {
                     entry: Entry {
@@ -426,7 +572,9 @@ fn walk(
                         size: m.len(),
                         dir: false,
                     },
-                    path: child.path(),
+                    file_id: file_identity_from_path(&child_path, &m),
+                    path: child_path,
+                    modified: m.modified().ok(),
                 }),
                 _ => *skipped += 1,
             }
@@ -723,9 +871,6 @@ fn serve_with(listener: TcpListener, shared: Arc<Shared>, greeting: Duration) {
         std::thread::spawn(move || {
             let _ = handle_within(s, &shared, greeting);
             drop(slot);
-            if !shared.active() {
-                trim_memory();
-            }
         });
     }
 }
@@ -741,6 +886,9 @@ fn handle_within(stream: TcpStream, shared: &Arc<Shared>, greeting: Duration) ->
     // together `greeting`, after which the connection is closed.
     configure(&stream, Duration::from_secs(10))?;
     let ip = stream.peer_addr()?.ip();
+    if shared.settings.lock().unwrap().lan_only && !is_lan(ip) {
+        return Ok(());
+    }
     let watch = stream.try_clone()?;
     let (greeted, deadline) = mpsc::channel::<()>();
     std::thread::spawn(move || {
@@ -768,7 +916,7 @@ fn handle_within(stream: TcpStream, shared: &Arc<Shared>, greeting: Duration) ->
         return Ok(());
     }
     match offer {
-        Offer::Text { text } => receive_text(ch, shared, &remote, ip, text),
+        Offer::Text { text } => receive_text(ch, shared, &remote, ip, text, trusted),
         Offer::Files {
             entries,
             resume: batch,
@@ -794,97 +942,27 @@ fn receive_text(
     remote: &Remote,
     ip: IpAddr,
     text: String,
+    trusted: bool,
 ) -> Result<()> {
-    if text.trim().is_empty() || text.len() > MAX_TEXT {
+    if text.len() > MAX_TEXT {
         ch.send_json(&Reply::no("文字为空或过长"))?;
         return Err(fail("文字为空或过长"));
     }
-    ch.send_json(&Reply::yes(None))?;
+    let text = strip_direction(&text);
+    if text.trim().is_empty() {
+        ch.send_json(&Reply::no("文字为空或过长"))?;
+        return Err(fail("文字为空或过长"));
+    }
+    if shared.messages.lock().unwrap().len() >= MAX_MESSAGES {
+        ch.send_json(&Reply::no("对方还有文字未读"))?;
+        return Ok(());
+    }
     let mut t = Transfer::new(false, &remote.about.name, ip.to_string());
     t.text = Some(text.clone());
     t.total = text.len() as u64;
-    t.done = t.total;
-    t.stage = Stage::Done;
-    let (id, _) = shared.add(t);
-    shared.messages.lock().unwrap().push(Message {
-        id,
-        peer: remote.about.name.clone(),
-        text,
-    });
-    shared.show();
-    Ok(())
-}
-
-/// Hash of a batch's entries, to recognise it when it is sent again.
-fn entries_hash(entries: &[Entry]) -> String {
-    to_hex(&Sha256::digest(
-        serde_json::to_vec(entries).unwrap_or_default(),
-    ))
-}
-
-/// Where an earlier attempt at this batch stopped, if it can be continued.
-fn resumable(key: &str, remote: &Remote, entries: &[Entry], folder: &Path) -> Option<Partial> {
-    let state = resume::load(key)?;
-    let sizes: Vec<u64> = entries.iter().filter(|e| !e.dir).map(|e| e.size).collect();
-    if state.sender != remote.id
-        || state.entries != entries_hash(entries)
-        || state.root != folder
-        || state.files_done > sizes.len()
-    {
-        resume::clear(key);
-        return None;
-    }
-    let part = state.part.filter(|part| {
-        let fits = fs::metadata(part)
-            .is_ok_and(|m| state.files_done < sizes.len() && m.len() <= sizes[state.files_done]);
-        if !fits {
-            let _ = fs::remove_file(part);
-        }
-        fits
-    });
-    Some(Partial {
-        files_done: state.files_done,
-        folders: state.folders.into_iter().collect(),
-        saved: state.saved,
-        part,
-        current: None,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn receive_files(
-    mut ch: Secure,
-    shared: &Shared,
-    remote: &Remote,
-    ip: IpAddr,
-    entries: Vec<Entry>,
-    key: Option<&str>,
-    trusted: bool,
-    folder: &Path,
-) -> Result<()> {
-    if let Err(e) = validate(&entries) {
-        let _ = ch.send_json(&Reply::no(describe(e.as_ref())));
-        return Err(e);
-    }
-    let items = summarize(&entries);
-    let mut t = Transfer::new(false, &remote.about.name, ip.to_string());
-    t.items = items.iter().map(|i| i.name.clone()).collect();
-    t.files = entries.iter().filter(|e| !e.dir).count();
-    t.total = entries.iter().map(|e| e.size).sum();
     t.stage = Stage::Waiting;
-    let (files, total) = (t.files, t.total);
     let (id, cancel) = shared.add(t);
     let _watch = watch_cancel(ch.stream(), &cancel)?;
-    let earlier = key.and_then(|k| resumable(k, remote, &entries, folder));
-    let resume_at = earlier.as_ref().map(|p| ResumeAt {
-        files: p.files_done,
-        offset: p
-            .part
-            .as_ref()
-            .and_then(|part| fs::metadata(part).ok())
-            .map_or(0, |m| m.len()),
-    });
-    let mut partial = earlier.unwrap_or_default();
     let outcome = (|| -> Result<()> {
         if !trusted {
             let (tx, rx) = mpsc::sync_channel(1);
@@ -894,11 +972,12 @@ fn receive_files(
                 peer_id: remote.id.clone(),
                 platform: remote.about.platform,
                 address: ip.to_string(),
-                items,
-                files,
-                total,
+                items: vec![],
+                files: 0,
+                total: text.len() as u64,
                 created: Instant::now(),
                 decision: tx,
+                text: Some(text.clone()),
             });
             shared.show();
             let decision = await_decision(ch.stream(), &rx);
@@ -925,9 +1004,272 @@ fn receive_files(
             }
         }
         cancelled(&cancel)?;
+        {
+            let mut messages = shared.messages.lock().unwrap();
+            if messages.len() >= MAX_MESSAGES {
+                drop(messages);
+                let _ = ch.send_json(&Reply::no("对方还有文字未读"));
+                return Err(ended(Stage::Declined, "还有文字未读"));
+            }
+            messages.push(Message {
+                id,
+                peer: remote.about.name.clone(),
+                text: text.clone(),
+            });
+        }
+        if let Err(e) = ch.send_json(&Reply::yes(None)) {
+            shared.messages.lock().unwrap().retain(|m| m.id != id);
+            return Err(e);
+        }
+        Ok(())
+    })();
+    shared.update(id, |t| {
+        conclude(t, &outcome, &cancel);
+        if outcome.is_ok() {
+            t.text = Some(text);
+        }
+    });
+    if outcome.is_ok() {
+        shared.show();
+    }
+    outcome
+}
+
+/// Hash of a batch's entries, to recognise it when it is sent again.
+fn entries_hash(entries: &[Entry]) -> String {
+    to_hex(&Sha256::digest(
+        serde_json::to_vec(entries).unwrap_or_default(),
+    ))
+}
+
+/// Where an earlier attempt at this batch stopped, if it can be continued.
+fn resumable(key: &str, remote: &Remote, entries: &[Entry], folder: &Path) -> Option<Partial> {
+    let state = resume::load(key)?;
+    if state.sender != remote.id {
+        return None;
+    }
+    let sizes: Vec<u64> = entries.iter().filter(|e| !e.dir).map(|e| e.size).collect();
+    if state.entries != entries_hash(entries)
+        || state.root != folder
+        || state.files_done > sizes.len()
+    {
+        resume::clear_for(&remote.id, key);
+        return None;
+    }
+    let part = state.part.filter(|part| {
+        let fits = fs::metadata(part)
+            .is_ok_and(|m| state.files_done < sizes.len() && m.len() <= sizes[state.files_done]);
+        if !fits {
+            let _ = fs::remove_file(part);
+        }
+        fits
+    });
+    Some(Partial {
+        files_done: state.files_done,
+        folders: state
+            .folders
+            .into_iter()
+            .map(|(k, v)| (path_key(&k), v))
+            .collect(),
+        saved: state.saved,
+        file_hashes: state.file_hashes,
+        file_paths: state.file_paths,
+        part,
+        current: None,
+        quarantine_failed: false,
+    })
+}
+
+/// Drop completed files that are gone or no longer match the hash we stored.
+/// Old progress files lacking hashes/paths are cleared and started over cleanly.
+fn settle_resume(
+    key: &str,
+    sender: &str,
+    partial: &mut Partial,
+    entries: &[Entry],
+    cancel: &AtomicBool,
+) -> Result<()> {
+    if partial.file_paths.len() < partial.files_done
+        || partial.file_hashes.len() < partial.files_done
+    {
+        resume::clear_for(sender, key);
+        if let Some(part) = partial.part.take() {
+            let _ = fs::remove_file(part);
+        }
+        *partial = Partial::default();
+        return Ok(());
+    }
+    let files: Vec<&Entry> = entries.iter().filter(|e| !e.dir).collect();
+    let mut ok = 0;
+    while ok < partial.files_done && ok < files.len() {
+        cancelled(cancel)?;
+        let path = &partial.file_paths[ok];
+        let hash = &partial.file_hashes[ok];
+        let size_ok = fs::metadata(path).is_ok_and(|m| m.len() == files[ok].size);
+        let hash_ok = if size_ok {
+            hash_file(path, cancel)?.as_deref() == Some(hash.as_str())
+        } else {
+            false
+        };
+        if !hash_ok {
+            break;
+        }
+        ok += 1;
+    }
+    if ok < partial.files_done {
+        for path in &partial.file_paths[ok..] {
+            let _ = fs::remove_file(path);
+            partial.saved.retain(|saved| saved != path);
+        }
+        partial.files_done = ok;
+        partial.file_hashes.truncate(ok);
+        partial.file_paths.truncate(ok);
+        if let Some(part) = partial.part.take() {
+            let _ = fs::remove_file(part);
+        }
+    }
+    Ok(())
+}
+
+fn needs_confirm(trusted: bool, total: u64) -> bool {
+    !trusted || total > CONFIRM_BATCH
+}
+
+fn remaining_bytes(entries: &[Entry], files_done: usize, resume_offset: u64) -> u64 {
+    let total: u64 = entries.iter().filter(|e| !e.dir).map(|e| e.size).sum();
+    let already_saved: u64 = entries
+        .iter()
+        .filter(|e| !e.dir)
+        .take(files_done)
+        .map(|e| e.size)
+        .sum();
+    total.saturating_sub(already_saved.saturating_add(resume_offset))
+}
+
+fn hash_file(path: &Path, cancel: &AtomicBool) -> Result<Option<String>> {
+    let Ok(mut file) = File::open(path) else {
+        return Ok(None);
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        cancelled(cancel)?;
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return Ok(None),
+        };
+        hasher.update(&buf[..n]);
+    }
+    Ok(Some(to_hex(&hasher.finalize())))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn receive_files(
+    mut ch: Secure,
+    shared: &Shared,
+    remote: &Remote,
+    ip: IpAddr,
+    entries: Vec<Entry>,
+    key: Option<&str>,
+    trusted: bool,
+    folder: &Path,
+) -> Result<()> {
+    if let Err(e) = validate(&entries) {
+        let _ = ch.send_json(&Reply::no(describe(e.as_ref())));
+        return Err(e);
+    }
+    let items = summarize(&entries);
+    let mut t = Transfer::new(false, &remote.about.name, ip.to_string());
+    t.items = items.iter().map(|i| i.name.clone()).collect();
+    t.files = entries.iter().filter(|e| !e.dir).count();
+    t.total = entries.iter().map(|e| e.size).sum();
+    t.stage = Stage::Waiting;
+    let (files, total) = (t.files, t.total);
+    let (id, cancel) = shared.add(t);
+    let _watch = watch_cancel(ch.stream(), &cancel)?;
+    let mut partial = Partial::default();
+    let mut _busy = None;
+    let mut resume_armed = false;
+    let ask = needs_confirm(trusted, total);
+    let outcome = (|| -> Result<()> {
+        if ask {
+            let (tx, rx) = mpsc::sync_channel(1);
+            shared.requests.lock().unwrap().push(Request {
+                id,
+                peer: remote.about.name.clone(),
+                peer_id: remote.id.clone(),
+                platform: remote.about.platform,
+                address: ip.to_string(),
+                items,
+                files,
+                total,
+                created: Instant::now(),
+                decision: tx,
+                text: None,
+            });
+            shared.show();
+            let decision = await_decision(ch.stream(), &rx);
+            shared.requests.lock().unwrap().retain(|r| r.id != id);
+            shared.wake();
+            match decision {
+                Decision::Accepted { trust: true } => trust(
+                    shared,
+                    &remote.id,
+                    &remote.about.name,
+                    remote.about.platform,
+                    &ip.to_string(),
+                ),
+                Decision::Accepted { trust: false } => {}
+                Decision::SenderLeft => return Err(ended(Stage::Cancelled, "对方已取消发送")),
+                Decision::Rejected => {
+                    let _ = ch.send_json(&Reply::no("对方拒绝了接收"));
+                    return Err(ended(Stage::Declined, "已拒绝"));
+                }
+                Decision::TimedOut => {
+                    let _ = ch.send_json(&Reply::no("对方没有在两分钟内确认"));
+                    return Err(ended(Stage::Declined, "超时未确认，已自动拒绝"));
+                }
+            }
+        }
+        cancelled(&cancel)?;
+        if let Some(key) = key {
+            match resume::try_busy(&remote.id, key) {
+                Some(guard) => _busy = Some(guard),
+                None => {
+                    let _ = ch.send_json(&Reply::no("同一批文件正在接收"));
+                    return Err(fail("同一批文件正在接收"));
+                }
+            }
+            if let Some(mut loaded) = resumable(key, remote, &entries, folder) {
+                settle_resume(key, &remote.id, &mut loaded, &entries, &cancel)?;
+                partial = loaded;
+            }
+            resume_armed = true;
+        }
+        let resume_offset = partial
+            .part
+            .as_ref()
+            .and_then(|part| fs::metadata(part).ok())
+            .map_or(0, |m| m.len());
+        let resume_at = if key.is_some() && (partial.files_done > 0 || partial.part.is_some()) {
+            Some(ResumeAt {
+                files: partial.files_done,
+                offset: resume_offset,
+            })
+        } else {
+            None
+        };
         if let Err(e) = fs::create_dir_all(folder) {
             let _ = ch.send_json(&Reply::no("对方无法写入接收文件夹"));
             return Err(fail(format!("无法创建接收文件夹：{}", describe(&e))));
+        }
+        let remaining = remaining_bytes(&entries, partial.files_done, resume_offset);
+        if let Some(free) = free_space(folder) {
+            if free < remaining {
+                let _ = ch.send_json(&Reply::no("对方磁盘空间不足"));
+                return Err(fail("磁盘空间不足"));
+            }
         }
         ch.send_json(&Reply::yes(resume_at))?;
         shared.update(id, |t| t.stage = Stage::Running);
@@ -939,17 +1281,22 @@ fn receive_files(
         })?;
         Ok(())
     })();
-    let kept = key.is_some_and(|key| {
-        keep_or_forget(
-            key,
-            &outcome,
-            &cancel,
-            remote,
-            &entries,
-            folder,
-            &mut partial,
-        )
-    });
+    let kept = if resume_armed {
+        key.is_some_and(|key| {
+            keep_or_forget(
+                key,
+                &outcome,
+                &cancel,
+                remote,
+                &entries,
+                folder,
+                &mut partial,
+            )
+        })
+    } else {
+        false
+    };
+    drop(_busy);
     let saved = partial.saved.clone();
     shared.update(id, |t| {
         t.saved = saved.clone();
@@ -960,6 +1307,8 @@ fn receive_files(
             } else if !saved.is_empty() {
                 t.detail = format!("{}（已保存的部分可以打开）", t.detail);
             }
+        } else if t.stage == Stage::Done && partial.quarantine_failed && t.detail.is_empty() {
+            t.detail = "已保存，但没能标记文件来源，打开时系统可能少一次安全提示".into();
         }
     });
     match &outcome {
@@ -1006,8 +1355,13 @@ fn keep_or_forget(
                 // Broke off before the kept part was reached.
                 None => partial.part.take(),
             };
+            if let Some(path) = &part {
+                if !mark_received(path) {
+                    partial.quarantine_failed = true;
+                }
+            }
             if partial.files_done == 0 && part.is_none() {
-                resume::clear(key);
+                resume::clear_for(&remote.id, key);
                 return false;
             }
             resume::save(
@@ -1019,13 +1373,15 @@ fn keep_or_forget(
                     files_done: partial.files_done,
                     folders: partial.folders.clone().into_iter().collect(),
                     saved: partial.saved.clone(),
+                    file_hashes: partial.file_hashes.clone(),
+                    file_paths: partial.file_paths.clone(),
                     part,
                 },
             );
             true
         }
         _ => {
-            resume::clear(key);
+            resume::clear_for(&remote.id, key);
             false
         }
     }
@@ -1039,10 +1395,14 @@ struct Partial {
     files_done: usize,
     folders: HashMap<String, PathBuf>,
     saved: Vec<PathBuf>,
+    /// SHA-256 of each completed file, parallel to `file_paths`.
+    file_hashes: Vec<String>,
+    file_paths: Vec<PathBuf>,
     /// Part of the next file, kept from an earlier attempt.
     part: Option<PathBuf>,
     /// File being received.
     current: Option<tempfile::NamedTempFile>,
+    quarantine_failed: bool,
 }
 
 fn receive_entries(
@@ -1064,6 +1424,8 @@ fn receive_entries(
             Some((top, rest)) => (top, Some(rest)),
             None => (e.path.as_str(), None),
         };
+        let top_nfc: String = top.nfc().collect();
+        let top_key = path_key(top);
         if !e.dir {
             files += 1;
             if files <= partial.files_done {
@@ -1075,18 +1437,21 @@ fn receive_entries(
         }
         if !e.dir && rest.is_none() {
             progress.file(&e.path);
-            let temp = receive_file(ch, e.size, root, partial, cancel, &mut progress)?;
-            partial.saved.push(persist_free(temp, root, top)?);
+            let (temp, hash) = receive_file(ch, e.size, root, partial, cancel, &mut progress)?;
+            let saved = persist_free(temp, root, &top_nfc)?;
+            partial.file_paths.push(saved.clone());
+            partial.file_hashes.push(hash);
+            partial.saved.push(saved);
             partial.files_done += 1;
             progress.file_done();
             continue;
         }
-        let base = match partial.folders.get(top) {
+        let base = match partial.folders.get(&top_key) {
             Some(p) => p.clone(),
             None => {
-                let p = claim_folder(root, top)?;
+                let p = claim_folder(root, &top_nfc)?;
                 partial.saved.push(p.clone());
-                partial.folders.insert(top.to_owned(), p.clone());
+                partial.folders.insert(top_key, p.clone());
                 p
             }
         };
@@ -1101,8 +1466,10 @@ fn receive_entries(
         let parent = dest.parent().ok_or_else(|| fail("路径无效"))?;
         fs::create_dir_all(parent)?;
         progress.file(&e.path);
-        let temp = receive_file(ch, e.size, parent, partial, cancel, &mut progress)?;
+        let (temp, hash) = receive_file(ch, e.size, parent, partial, cancel, &mut progress)?;
         temp.persist_noclobber(&dest).map_err(|e| e.error)?;
+        partial.file_paths.push(dest.clone());
+        partial.file_hashes.push(hash);
         partial.files_done += 1;
         progress.file_done();
     }
@@ -1120,12 +1487,15 @@ fn receive_file(
     partial: &mut Partial,
     cancel: &AtomicBool,
     progress: &mut Progress,
-) -> Result<tempfile::NamedTempFile> {
+) -> Result<(tempfile::NamedTempFile, String)> {
     let mut hash = Sha256::new();
     let mut done = 0;
     let temp = match partial.part.take() {
         Some(part) => {
             let mut file = fs::OpenOptions::new().read(true).append(true).open(&part)?;
+            // Append mode may leave the read cursor at the end on Windows.
+            // Hash from the first byte or the resumed file will not match.
+            file.seek(SeekFrom::Start(0))?;
             done = io::copy(&mut io::BufReader::with_capacity(CHUNK, &mut file), &mut hash)?;
             progress.skip(done);
             tempfile::NamedTempFile::from_parts(file, tempfile::TempPath::try_from_path(part)?)
@@ -1136,6 +1506,7 @@ fn receive_file(
     };
     let temp = partial.current.insert(temp);
     let mut corrupt = false;
+    let mut digest = None;
     let outcome = (|| -> Result<()> {
         while done < size {
             cancelled(cancel)?;
@@ -1150,10 +1521,12 @@ fn receive_file(
             progress.add(data.len());
         }
         cancelled(cancel)?;
-        if done != size || ch.recv()? != hash.finalize().as_slice() {
+        let sum = hash.finalize();
+        if done != size || ch.recv()? != sum.as_slice() {
             corrupt = true;
             return Err(fail("文件校验失败：内容在传输中损坏"));
         }
+        digest = Some(sum);
         Ok(())
     })();
     if corrupt {
@@ -1162,14 +1535,19 @@ fn receive_file(
     }
     outcome?;
     let temp = partial.current.take().expect("set above");
-    mark_received(temp.path());
-    Ok(temp)
+    if !mark_received(temp.path()) {
+        partial.quarantine_failed = true;
+    }
+    Ok((
+        temp,
+        to_hex(digest.expect("hash stored on success").as_slice()),
+    ))
 }
 
 /// Mark a received file as coming from another computer, as browsers do
 /// with downloads: Gatekeeper / SmartScreen then check programs before they
 /// first run, and Office opens documents in Protected View.
-fn mark_received(path: &Path) {
+fn mark_received(path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -1187,8 +1565,10 @@ fn mark_received(path: &Path) {
                     value.len(),
                     0,
                     0,
-                );
+                ) == 0
             }
+        } else {
+            false
         }
     }
     #[cfg(windows)]
@@ -1196,10 +1576,13 @@ fn mark_received(path: &Path) {
         // Internet zone, as for downloads. Ignored on non-NTFS drives.
         let mut stream = path.as_os_str().to_owned();
         stream.push(":Zone.Identifier");
-        let _ = fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+        fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n").is_ok()
     }
     #[cfg(not(any(target_os = "macos", windows)))]
-    let _ = path;
+    {
+        let _ = path;
+        true
+    }
 }
 
 /// Save a received top-level file under its name, or "name (2)" and so on
@@ -1306,11 +1689,33 @@ pub fn send(shared: Arc<Shared>, target: Target, payload: Payload) -> u64 {
             }
             Err(_) => {}
         }
-        if !shared.active() {
-            trim_memory();
-        }
     });
     id
+}
+
+/// Wait until bytes arrive on `stream` (or EOF/error) while polling `cancel`,
+/// because on Windows `shutdown()` from another thread does not reliably wake
+/// a blocking `recv()` with a long timeout.
+fn wait_for_reply(stream: &TcpStream, cancel: &AtomicBool, timeout: Duration) -> Result<()> {
+    let start = Instant::now();
+    stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+    loop {
+        cancelled(cancel)?;
+        if start.elapsed() >= timeout {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out").into());
+        }
+        match stream.peek(&mut [0; 1]) {
+            Ok(_) => return Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 fn send_batch(
@@ -1358,18 +1763,29 @@ fn send_batch(
     configure(&stream, Duration::from_secs(15))?;
     let _watch = watch_cancel(&stream, cancel)?;
     let (mut ch, remote) = wire::connect(stream, &shared.identity, &about(shared))?;
-    if !target.id.is_empty() && remote.id != target.id {
+    let expected_id = if !target.id.is_empty() {
+        target.id.clone()
+    } else {
+        shared.pinned_id(target.address.ip())
+    };
+    if !expected_id.is_empty() && remote.id != expected_id {
         return Err(fail("对方的设备身份与列表中的不一致，为安全起见已停止发送"));
     }
+    shared.pin_address(target.address.ip(), &remote.id);
     remember(shared, &remote, target.address.ip());
     shared.update(id, |t| {
         t.peer = remote.about.name.clone();
+        t.target = Some((target.address, remote.id.clone()));
         t.stage = Stage::Waiting;
     });
     ch.send_json(&offer)?;
     // The receiver may take up to CONSENT_TIMEOUT to answer.
-    ch.stream()
-        .set_read_timeout(Some(CONSENT_TIMEOUT + Duration::from_secs(15)))?;
+    wait_for_reply(
+        ch.stream(),
+        cancel,
+        CONSENT_TIMEOUT + Duration::from_secs(15),
+    )?;
+    ch.stream().set_read_timeout(Some(Duration::from_secs(15)))?;
     let reply: Reply = ch.recv_json(64 * 1024)?;
     if !reply.accept {
         let reason = if reply.reason.is_empty() {
@@ -1411,7 +1827,12 @@ fn send_batch(
             ))
         };
         let mut file = File::open(&s.path).map_err(|_| changed())?;
-        if file.metadata()?.len() != s.entry.size {
+        let meta = file.metadata()?;
+        if meta.len() != s.entry.size
+            || s.modified.is_some_and(|t| meta.modified().ok() != Some(t))
+            || s.file_id
+                .is_some_and(|id| file_identity_from_file(&file, &meta) != Some(id))
+        {
             return Err(changed());
         }
         let mut hash = Sha256::new();
@@ -1477,6 +1898,67 @@ pub fn parse_address(text: &str) -> std::result::Result<SocketAddr, String> {
     }
     text.parse()
         .map_err(|_| "请输入有效的 IP 地址，例如 192.168.1.20".into())
+}
+
+/// Bytes free on the volume that holds `path`, when the OS will say.
+fn free_space(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stat = unsafe { std::mem::zeroed::<libc::statvfs>() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut stat) } != 0 {
+            return None;
+        }
+        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                dir: *const u16,
+                free_to_caller: *mut u64,
+                total: *mut u64,
+                total_free: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free = 0u64;
+        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+        (ok != 0).then_some(free)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[cfg(test)]
+pub struct TestEnv {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// One test at a time. Background threads write settings and resume files
+/// into the process-wide config directory.
+#[cfg(test)]
+pub fn test_env() -> TestEnv {
+    let guard = TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = std::env::temp_dir().join(format!("lan-transfer-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::env::set_var("LAN_TRANSFER_CONFIG_DIR", &dir);
+    TestEnv { _guard: guard }
 }
 
 #[cfg(test)]

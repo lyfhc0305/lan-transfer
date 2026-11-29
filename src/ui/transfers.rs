@@ -38,7 +38,7 @@ fn waiting_spinner(ui: &mut Ui, color: Color32) {
         })
         .collect();
     ui.painter()
-        .add(egui::Shape::line(points, Stroke::new(1.5, color)));
+        .add(egui::Shape::line(points, Stroke::new(1.5_f32, color)));
 }
 
 enum Action {
@@ -249,9 +249,12 @@ impl App {
         let Some(t) = self.shared.transfer(id) else {
             return;
         };
-        let Some((address, device)) = t.target.clone() else {
+        let Some((address, mut device)) = t.target.clone() else {
             return;
         };
+        if device.is_empty() {
+            device = self.shared.pinned_id(address.ip());
+        }
         let payload = match &t.text {
             Some(text) => Payload::Text(text.clone()),
             None => Payload::Files(t.sources.clone()),

@@ -152,6 +152,7 @@ pub fn app(ctx: &Context, shared: Arc<Shared>, quit: Arc<AtomicBool>) -> Option<
                 total: 1_122_394_000,
                 created: Instant::now(),
                 decision: tx,
+                text: None,
             });
         }
         "message" => shared.messages.lock().unwrap().push(Message {

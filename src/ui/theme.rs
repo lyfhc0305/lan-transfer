@@ -223,7 +223,7 @@ fn apply(style: &mut egui::Style, p: &Palette) {
     };
     v.panel_fill = p.bg;
     v.window_fill = p.surface;
-    v.window_stroke = Stroke::new(1., p.border);
+    v.window_stroke = Stroke::new(1_f32, p.border);
     v.window_corner_radius = CornerRadius::same(14);
     v.window_shadow = Shadow {
         offset: [0, 14],
@@ -245,8 +245,8 @@ fn apply(style: &mut egui::Style, p: &Palette) {
     v.warn_fg_color = p.warning;
     v.error_fg_color = p.danger;
     v.selection.bg_fill = p.accent.gamma_multiply(if p.dark { 0.45 } else { 0.22 });
-    v.selection.stroke = Stroke::new(1.5, p.accent);
-    v.text_cursor.stroke = Stroke::new(1.5, p.accent);
+    v.selection.stroke = Stroke::new(1.5_f32, p.accent);
+    v.text_cursor.stroke = Stroke::new(1.5_f32, p.accent);
     v.striped = false;
     v.indent_has_left_vline = false;
     v.override_text_color = None;
@@ -255,8 +255,8 @@ fn apply(style: &mut egui::Style, p: &Palette) {
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = p.surface;
     w.noninteractive.weak_bg_fill = p.surface;
-    w.noninteractive.bg_stroke = Stroke::new(1., p.separator);
-    w.noninteractive.fg_stroke = Stroke::new(1., p.text);
+    w.noninteractive.bg_stroke = Stroke::new(1_f32, p.separator);
+    w.noninteractive.fg_stroke = Stroke::new(1_f32, p.text);
     w.noninteractive.corner_radius = radius;
     for (state, fill, stroke) in [
         (&mut w.inactive, p.input, p.border),
@@ -266,8 +266,8 @@ fn apply(style: &mut egui::Style, p: &Palette) {
     ] {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
-        state.bg_stroke = Stroke::new(1., stroke);
-        state.fg_stroke = Stroke::new(1.5, p.text);
+        state.bg_stroke = Stroke::new(1_f32, stroke);
+        state.fg_stroke = Stroke::new(1.5_f32, p.text);
         state.corner_radius = radius;
         state.expansion = 0.;
     }

@@ -6,7 +6,7 @@ use egui::{Modal, TextEdit};
 fn dialog_frame(p: &theme::Palette) -> Frame {
     Frame::new()
         .fill(p.surface)
-        .stroke(Stroke::new(1., p.border))
+        .stroke(Stroke::new(1_f32, p.border))
         .corner_radius(16)
         .inner_margin(Margin::same(20))
         .shadow(Shadow {
@@ -22,8 +22,22 @@ fn dialog_width(ctx: &Context, preferred: f32) -> f32 {
     preferred.min(ctx.screen_rect().width() - 2. * PAD - 40.)
 }
 
-/// Find the first http(s) link in a text. Links end at a space or at the
-/// first non-ASCII character (Chinese punctuation right after a link).
+const REQUEST_TEXT_PREVIEW_CHARS: usize = 1500;
+
+fn preview_text(text: &str, max_chars: usize) -> (String, Option<usize>) {
+    let total = text.chars().count();
+    if total <= max_chars {
+        (text.to_owned(), None)
+    } else {
+        let mut s: String = text.chars().take(max_chars).collect();
+        s.push('…');
+        (s, Some(total))
+    }
+}
+
+/// Find the first http(s) link in a text. Links end at a space, control
+/// character, or at the first non-ASCII character (Chinese punctuation right
+/// after a link).
 fn first_link(text: &str) -> Option<&str> {
     let start = ["https://", "http://"]
         .iter()
@@ -31,7 +45,12 @@ fn first_link(text: &str) -> Option<&str> {
         .min()?;
     let rest = &text[start..];
     let end = rest
-        .find(|c: char| c.is_whitespace() || !c.is_ascii() || "<>\"'()[]{}".contains(c))
+        .find(|c: char| {
+            c.is_whitespace()
+                || c.is_control()
+                || !c.is_ascii()
+                || "<>\"'()[]{}".contains(c)
+        })
         .unwrap_or(rest.len());
     let link = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
     (link.len() > "https://".len()).then_some(link)
@@ -75,15 +94,20 @@ impl App {
                             .font(bold(16.))
                             .color(p.text),
                     );
-                    let what = match (request.items.len(), request.files) {
-                        (1, _) if !request.items[0].dir => "1 个文件".to_owned(),
-                        (_, files) => format!("{files} 个文件"),
+                    let what = if request.text.is_some() {
+                        "一段文字".to_owned()
+                    } else {
+                        match (request.items.len(), request.files) {
+                            (1, _) if !request.items[0].dir => "1 个文件".to_owned(),
+                            (_, files) => format!("{files} 个文件"),
+                        }
                     };
-                    ui.label(
-                        RichText::new(format!("想发给你 {what}（{}）", size(request.total)))
-                            .font(body(13.))
-                            .color(p.text_2),
-                    );
+                    let detail = if request.text.is_some() {
+                        "想发给你一段文字".to_owned()
+                    } else {
+                        format!("想发给你 {what}（{}）", size(request.total))
+                    };
+                    ui.label(RichText::new(detail).font(body(13.)).color(p.text_2));
                 });
                 ui.add_space(10.);
                 // What is coming.
@@ -94,6 +118,36 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 0.;
+                        if let Some(text) = &request.text {
+                            let (shown_text, truncated_total) =
+                                preview_text(text, REQUEST_TEXT_PREVIEW_CHARS);
+                            ui.add_space(4.);
+                            egui::ScrollArea::vertical()
+                                .id_salt(("request-text", request.id))
+                                .max_height(180.)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&shown_text)
+                                                .font(body(13.))
+                                                .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            if let Some(total) = truncated_total {
+                                ui.add_space(4.);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "仅显示前 {REQUEST_TEXT_PREVIEW_CHARS} 字，还有 {} 字（接收后可查看）",
+                                        total - REQUEST_TEXT_PREVIEW_CHARS
+                                    ))
+                                    .font(body(11.5))
+                                    .color(p.muted),
+                                );
+                            }
+                            ui.add_space(4.);
+                        }
                         let shown = request.items.len().min(4);
                         for item in &request.items[..shown] {
                             ui.horizontal(|ui| {
@@ -183,6 +237,77 @@ impl App {
         }
     }
 
+    pub(super) fn trust_dialog(&mut self, ctx: &Context) {
+        let Some(ask) = self.trust_ask.clone() else {
+            return;
+        };
+        let p = palette(&ctx.style().visuals);
+        let width = dialog_width(ctx, 360.);
+        let mut close = false;
+        let mut accept = false;
+        let response = Modal::new(Id::new("trust-device"))
+            .backdrop_color(p.backdrop)
+            .frame(dialog_frame(p))
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                ui.label(RichText::new("信任此设备？").font(bold(16.)).color(p.text));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "以后自动接收「{}」发来的文件和文字。名称可以仿冒，请与对方设置页底部的本机指纹核对。",
+                            ask.name
+                        ))
+                        .font(body(13.))
+                        .color(p.text_2),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.);
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {} · 指纹 {}",
+                        ask.platform.label(),
+                        ask.address,
+                        fingerprint(&ask.id)
+                    ))
+                    .font(body(12.))
+                    .color(p.text),
+                );
+                ui.add_space(12.);
+                ui.columns(2, |cols| {
+                    let w = cols[0].available_width();
+                    if Button::secondary("取消")
+                        .min_width(w)
+                        .height(38.)
+                        .show(&mut cols[0])
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                    if Button::primary("信任")
+                        .min_width(w)
+                        .height(38.)
+                        .show(&mut cols[1])
+                        .clicked()
+                    {
+                        accept = true;
+                    }
+                });
+            });
+        if accept {
+            network::trust(
+                &self.shared,
+                &ask.id,
+                &ask.name,
+                ask.platform,
+                &ask.address,
+            );
+            self.trust_ask = None;
+        } else if close || response.should_close() {
+            self.trust_ask = None;
+        }
+    }
+
     pub(super) fn message_dialog(&mut self, ctx: &Context) {
         let Some(message) = self.shared.messages.lock().unwrap().first().cloned() else {
             return;
@@ -254,7 +379,8 @@ impl App {
                             done = true;
                         }
                         if let Some(link) = &link {
-                            if Button::secondary("打开链接")
+                            let label = format!("打开 {}", ellipsize(link, 22));
+                            if Button::secondary(&label)
                                 .icon(Icon::External)
                                 .show(ui)
                                 .on_hover_text(link)
@@ -445,5 +571,19 @@ mod tests {
             Some("https://meeting.example.com/j/8842")
         );
         assert_eq!(super::first_link("see http://a.b/c."), Some("http://a.b/c"));
+        assert_eq!(
+            super::first_link("https://example.com/a\x1b[31m"),
+            Some("https://example.com/a")
+        );
+    }
+
+    #[test]
+    fn request_text_preview_is_truncated() {
+        let short = "hello";
+        assert_eq!(super::preview_text(short, 10), ("hello".to_owned(), None));
+        let long = "a".repeat(20);
+        let (shown, total) = super::preview_text(&long, 10);
+        assert_eq!(shown, format!("{}…", "a".repeat(10)));
+        assert_eq!(total, Some(20));
     }
 }
