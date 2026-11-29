@@ -101,6 +101,14 @@ struct Manual {
     address: SocketAddr,
 }
 
+#[derive(Clone)]
+struct TrustAsk {
+    id: String,
+    name: String,
+    platform: Platform,
+    address: String,
+}
+
 #[derive(Default)]
 struct AddressDialog {
     open: bool,
@@ -124,6 +132,9 @@ pub struct App {
     address_dialog: AddressDialog,
     /// "Trust this device" in the request dialog, per request.
     trust_choice: (u64, bool),
+    /// "Trust this device" chosen from a device tile, confirmed in a dialog
+    /// that shows the fingerprint.
+    trust_ask: Option<TrustAsk>,
     name_draft: String,
     exit_confirm: bool,
     /// Set once the user chose to end running tasks; the window closes when
@@ -166,6 +177,7 @@ impl App {
             toast: None,
             address_dialog: AddressDialog::default(),
             trust_choice: (0, false),
+            trust_ask: None,
             name_draft,
             exit_confirm: false,
             exit_deadline: None,
@@ -534,7 +546,7 @@ impl App {
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(p.surface)
-                    .stroke(Stroke::new(1., p.border))
+                    .stroke(Stroke::new(1_f32, p.border))
                     .corner_radius(12)
                     .inner_margin(Margin::symmetric(12, 10))
                     .shadow(Shadow {
@@ -605,7 +617,7 @@ impl App {
         painter.rect_filled(screen, 0, p.bg.gamma_multiply(0.94));
         let inner = screen.shrink(14.);
         painter.rect_filled(inner, 16, p.accent_soft.gamma_multiply(0.85));
-        widgets::dashed_rounded_rect(&painter, inner, 16., Stroke::new(2., p.accent));
+        widgets::dashed_rounded_rect(&painter, inner, 16., Stroke::new(2_f32, p.accent));
         let c = inner.center() - vec2(0., 26.);
         painter.circle_filled(c, 30., p.accent);
         icons::paint(
@@ -663,6 +675,23 @@ pub(crate) fn open_folder(path: &Path) -> std::io::Result<()> {
     open::that_detached(path)
 }
 
+#[cfg(windows)]
+fn explorer_select_arg(path: &Path) -> std::io::Result<std::ffi::OsString> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let mut wide: Vec<u16> = "/select,\"".encode_utf16().collect();
+    for u in path.as_os_str().encode_wide() {
+        if matches!(u, 0 | 0x0A | 0x0D | 0x22) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "路径包含不支持的字符",
+            ));
+        }
+        wide.push(if u == b'/' as u16 { b'\\' as u16 } else { u });
+    }
+    wide.push(b'"' as u16);
+    Ok(std::ffi::OsString::from_wide(&wide))
+}
+
 /// Show a file selected in Finder / Explorer.
 fn reveal(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
@@ -676,8 +705,9 @@ fn reveal(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let select = explorer_select_arg(path)?;
         std::process::Command::new("explorer.exe")
-            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .raw_arg(select)
             .spawn()
             .map(|_| ())
     }
@@ -795,7 +825,14 @@ impl App {
         if open && self.page == Page::Home {
             self.pick_files();
         }
-        if escape && self.page != Page::Home && !self.address_dialog.open {
+        if escape
+            && self.page != Page::Home
+            && !self.address_dialog.open
+            && self.trust_ask.is_none()
+            && !self.exit_confirm
+            && self.shared.requests.lock().unwrap().is_empty()
+            && self.shared.messages.lock().unwrap().is_empty()
+        {
             self.page = Page::Home;
         }
     }
@@ -814,9 +851,12 @@ impl App {
             }
         }
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        if self.shared.focused.swap(focused, Ordering::Relaxed) && !focused {
-            trim_memory();
-        }
+        // Losing focus used to empty the Windows working set. The pages fault
+        // straight back in on the next paint, which shows up as CPU and memory
+        // churn while the window is merely in the background.
+        self.shared
+            .focused
+            .store(focused, Ordering::Relaxed);
         if self.quit.swap(false, Ordering::Relaxed) {
             self.quit(ctx);
         }
@@ -883,7 +923,7 @@ impl App {
                     ui.painter().hline(
                         ui.ctx().screen_rect().x_range(),
                         top,
-                        Stroke::new(1., p.border),
+                        Stroke::new(1_f32, p.border),
                     );
                     centered(ui, |ui| self.send_bar(ui))
                 });
@@ -915,6 +955,8 @@ impl App {
             self.request_dialog(ctx);
         } else if !self.shared.messages.lock().unwrap().is_empty() {
             self.message_dialog(ctx);
+        } else if self.trust_ask.is_some() {
+            self.trust_dialog(ctx);
         } else if self.address_dialog.open {
             self.address_dialog(ctx);
         }
@@ -930,7 +972,9 @@ impl App {
         if self.shared.active() && self.shared.visible.load(Ordering::Relaxed) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        note_ui_frame();
+        // Do not record a frame for the Windows working-set trimmer. That
+        // path called EmptyWorkingSet after every idle transition and made
+        // the process look busy the next time Windows painted it.
     }
 }
 
@@ -956,6 +1000,7 @@ mod tests {
 
     #[test]
     fn every_page_and_dialog_renders_in_light_and_dark() {
+        let _env = crate::network::test_env();
         let folder = tempfile::tempdir().unwrap();
         let ctx = Context::default();
         configure(&ctx);
@@ -985,6 +1030,7 @@ mod tests {
 
     #[test]
     fn idle_and_waiting_repaints_are_throttled() {
+        let _env = crate::network::test_env();
         let folder = tempfile::tempdir().unwrap();
         let ctx = Context::default();
         configure(&ctx);
@@ -1089,6 +1135,7 @@ mod tests {
             total: 2048,
             created: Instant::now(),
             decision: tx,
+            text: None,
         });
         shared.messages.lock().unwrap().push(Message {
             id: 9,
@@ -1160,5 +1207,57 @@ mod tests {
     fn short_text_helpers() {
         assert_eq!(ellipsize("abcdef", 4), "abc…");
         assert_eq!(ellipsize("abc", 4), "abc");
+    }
+
+    #[test]
+    fn pinned_manual_tile_is_not_replaced_by_mismatched_peer() {
+        let _env = crate::network::test_env();
+        let folder = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        configure(&ctx);
+        let shared = Shared::new(
+            Settings {
+                folder: folder.path().into(),
+                name: "测试".into(),
+                ..Settings::default()
+            },
+            ctx.clone(),
+        );
+        let addr: SocketAddr = format!("192.168.1.50:{PORT}").parse().unwrap();
+        let id_a = "a".repeat(64);
+        let id_b = "b".repeat(64);
+        shared.pin_address(addr.ip(), &id_a);
+        shared.peers.lock().unwrap().push(Peer {
+            id: id_b.clone(),
+            name: "测试".into(),
+            platform: Platform::Windows,
+            address: addr,
+            seen: Instant::now(),
+        });
+        let mut app = App::new(shared.clone(), Arc::new(AtomicBool::new(false)), None, None);
+        app.manual.push(Manual { address: addr });
+        let manual_key = format!("ip:{addr}");
+        app.selected = Some(manual_key.clone());
+
+        frame(&ctx, &mut app, egui::Theme::Light, vec2(460., 660.));
+        assert_eq!(app.selected.as_deref(), Some(manual_key.as_str()));
+        let target = app.selected_target().expect("manual target kept");
+        assert_eq!(target.id, id_a);
+
+        // Once the real device with the matching ID answers, selection upgrades to it.
+        shared.peers.lock().unwrap()[0].id = id_a.clone();
+        frame(&ctx, &mut app, egui::Theme::Light, vec2(460., 660.));
+        assert_eq!(app.selected.as_deref(), Some(id_a.as_str()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explorer_select_arg_handles_spaces_and_rejects_quotes() {
+        let arg = explorer_select_arg(Path::new("C:/Users/me/报告 (2).pdf")).unwrap();
+        assert_eq!(arg, r#"/select,"C:\Users\me\报告 (2).pdf""#);
+        let comma = explorer_select_arg(Path::new(r"C:\a, b\c.txt")).unwrap();
+        assert_eq!(comma, r#"/select,"C:\a, b\c.txt""#);
+        assert!(explorer_select_arg(Path::new("C:\\bad\"name.txt")).is_err());
+        assert!(explorer_select_arg(Path::new("C:\\bad\nname.txt")).is_err());
     }
 }

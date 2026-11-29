@@ -17,7 +17,7 @@ pub const RADIUS: u8 = 12;
 pub fn card_frame(p: &Palette) -> Frame {
     Frame::new()
         .fill(p.surface)
-        .stroke(Stroke::new(1., p.border))
+        .stroke(Stroke::new(1_f32, p.border))
         .corner_radius(CornerRadius::same(RADIUS))
         .inner_margin(Margin::same(14))
         .shadow(Shadow {
@@ -59,7 +59,7 @@ pub fn separator(ui: &mut Ui) {
     ui.painter().hline(
         rect.x_range(),
         rect.center().y,
-        Stroke::new(1., p.separator),
+        Stroke::new(1_f32, p.separator),
     );
 }
 
@@ -76,7 +76,7 @@ pub fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: f32) {
         ui.painter().rect_stroke(
             rect.expand(2.),
             radius + 2.,
-            Stroke::new(2., p.accent.gamma_multiply(0.7)),
+            Stroke::new(2_f32, p.accent.gamma_multiply(0.7)),
             StrokeKind::Outside,
         );
     }
@@ -243,7 +243,7 @@ impl<'a> Button<'a> {
                     } else {
                         p.surface
                     },
-                    Stroke::new(1., p.border_strong),
+                    Stroke::new(1_f32, p.border_strong),
                     if enabled { p.text } else { p.faint },
                 ),
                 (Kind::Ghost, _) => (
@@ -302,7 +302,7 @@ impl<'a> Button<'a> {
                 ui.painter().hline(
                     text_pos.x..=text_pos.x + content_w - icon_w,
                     y,
-                    Stroke::new(1., fg.gamma_multiply(0.6)),
+                    Stroke::new(1_f32, fg.gamma_multiply(0.6)),
                 );
             }
             focus_ring(ui, &response, rect, radius as f32);
@@ -520,7 +520,7 @@ pub fn checkbox(ui: &mut Ui, value: &mut bool, label: &str) -> bool {
         painter.rect_stroke(
             bx,
             5,
-            Stroke::new(1.3, border.gamma_multiply(1. - t)),
+            Stroke::new(1.3_f32, border.gamma_multiply(1. - t)),
             StrokeKind::Inside,
         );
     }

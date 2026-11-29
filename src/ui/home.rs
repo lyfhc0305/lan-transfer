@@ -51,20 +51,30 @@ impl App {
                 }
             })
             .collect();
+        let pinned = self.shared.pinned.lock().unwrap().clone();
+        drop(settings);
         for m in &self.manual {
-            if peers.iter().any(|p| p.address.ip() == m.address.ip()) {
+            let id = pinned.get(&m.address.ip()).cloned().unwrap_or_default();
+            if peers
+                .iter()
+                .any(|p| p.address.ip() == m.address.ip() && (id.is_empty() || p.id == id))
+            {
                 continue;
             }
             let ip = m.address.ip().to_string();
             tiles.push(Tile {
                 key: format!("ip:{}", m.address),
                 name: ip.clone(),
-                sub: "手动添加".into(),
+                sub: if id.is_empty() {
+                    "手动添加".into()
+                } else {
+                    "已核对身份".into()
+                },
                 trusted: false,
                 platform: Platform::Other,
                 target: Target {
                     address: m.address,
-                    id: String::new(),
+                    id,
                     name: ip,
                 },
                 manual: true,
@@ -73,7 +83,7 @@ impl App {
         tiles
     }
 
-    fn selected_target(&self) -> Option<Target> {
+    pub(super) fn selected_target(&self) -> Option<Target> {
         let key = self.selected.as_ref()?;
         let peers = self.shared.peers.lock().unwrap();
         if let Some(p) = peers.iter().find(|p| &p.id == key) {
@@ -88,13 +98,17 @@ impl App {
             .manual
             .iter()
             .find(|m| m.address.to_string() == addr_str)?;
-        if peers.iter().any(|p| p.address.ip() == m.address.ip()) {
+        let id = self.shared.pinned_id(m.address.ip());
+        if peers
+            .iter()
+            .any(|p| p.address.ip() == m.address.ip() && (id.is_empty() || p.id == id))
+        {
             return None;
         }
         let ip = m.address.ip().to_string();
         Some(Target {
             address: m.address,
-            id: String::new(),
+            id,
             name: ip,
         })
     }
@@ -103,17 +117,20 @@ impl App {
 
     fn devices(&mut self, ui: &mut Ui) {
         let tiles = self.tiles();
-        // An address typed in has answered: select the discovered device.
+        // An address typed in has answered: select the discovered device,
+        // unless the address is pinned to a different verified identity.
         if let Some(address) = self
             .selected
             .as_deref()
             .and_then(|k| k.strip_prefix("ip:"))
             .and_then(|a| a.parse::<SocketAddr>().ok())
         {
-            if let Some(t) = tiles
-                .iter()
-                .find(|t| !t.manual && t.target.address.ip() == address.ip())
-            {
+            let pinned_id = self.shared.pinned_id(address.ip());
+            if let Some(t) = tiles.iter().find(|t| {
+                !t.manual
+                    && t.target.address.ip() == address.ip()
+                    && (pinned_id.is_empty() || t.target.id == pinned_id)
+            }) {
                 self.selected = Some(t.key.clone());
             }
         }
@@ -122,9 +139,6 @@ impl App {
             if !tiles.iter().any(|t| &t.key == key) {
                 self.selected = None;
             }
-        }
-        if self.selected.is_none() && tiles.len() == 1 {
-            self.selected = Some(tiles[0].key.clone());
         }
         ui.horizontal(|ui| {
             widgets::section_label(ui, "附近的设备");
@@ -169,6 +183,12 @@ impl App {
                                 {
                                     remove = Some(tile.target.address);
                                     ui.close_menu();
+                                } else if !tile.target.id.is_empty()
+                                    && widgets::menu_item(ui, Icon::Shield, "忘记已核对的身份", false)
+                                        .clicked()
+                                {
+                                    self.shared.unpin_address(tile.target.address.ip());
+                                    ui.close_menu();
                                 }
                             } else if tile.trusted {
                                 if widgets::menu_item(ui, Icon::Shield, "取消信任", false).clicked()
@@ -185,13 +205,12 @@ impl App {
                             )
                             .clicked()
                             {
-                                network::trust(
-                                    &self.shared,
-                                    &tile.key,
-                                    &tile.name,
-                                    tile.platform,
-                                    &tile.target.address.ip().to_string(),
-                                );
+                                self.trust_ask = Some(TrustAsk {
+                                    id: tile.key.clone(),
+                                    name: tile.name.clone(),
+                                    platform: tile.platform,
+                                    address: tile.target.address.ip().to_string(),
+                                });
                                 ui.close_menu();
                             }
                         });
@@ -202,6 +221,7 @@ impl App {
             });
         }
         if let Some(address) = remove {
+            self.shared.unpin_address(address.ip());
             self.manual.retain(|m| m.address != address);
             self.shared
                 .manual
@@ -235,14 +255,14 @@ impl App {
                         ui.painter().circle_stroke(
                             c,
                             12. + phase * 16.,
-                            Stroke::new(1.5, p.accent.gamma_multiply((1. - phase) * 0.55)),
+                            Stroke::new(1.5_f32, p.accent.gamma_multiply((1. - phase) * 0.55)),
                         );
                     }
                 } else {
                     ui.painter().circle_stroke(
                         c,
                         24.,
-                        Stroke::new(1.5, p.accent.gamma_multiply(0.2)),
+                        Stroke::new(1.5_f32, p.accent.gamma_multiply(0.2)),
                     );
                 }
                 ui.painter().circle_filled(c, 13., p.accent_soft);
@@ -358,7 +378,7 @@ impl App {
             painter,
             rect.shrink(0.5),
             widgets::RADIUS as f32,
-            Stroke::new(1.3, if hot { p.accent } else { p.border_strong }),
+            Stroke::new(1.3_f32, if hot { p.accent } else { p.border_strong }),
         );
         let c = pos2(rect.center().x, rect.top() + 46.);
         painter.circle_filled(c, 22., p.accent_soft);
@@ -567,6 +587,17 @@ impl App {
             (Some(t), true) => format!("发送给 {}", ellipsize(&t.name, 16)),
         };
         let enabled = target.is_some() && has_content;
+        if let Some(id) = target
+            .as_ref()
+            .map(|t| t.id.as_str())
+            .filter(|id| !id.is_empty())
+        {
+            ui.label(
+                RichText::new(format!("指纹 {}", fingerprint(id)))
+                    .font(body(11.))
+                    .color(pal(ui).muted),
+            );
+        }
         let clicked = Button::primary(&label)
             .icon(Icon::ArrowUp)
             .enabled(enabled)
@@ -625,7 +656,7 @@ impl App {
             } else {
                 p.surface
             },
-            Stroke::new(1., p.border),
+            Stroke::new(1_f32, p.border),
             egui::StrokeKind::Inside,
         );
         let icon = if t.outgoing {
@@ -710,7 +741,7 @@ fn device_tile(ui: &mut Ui, tile: &Tile, selected: bool, width: f32) -> egui::Re
         };
         if !selected {
             painter.circle_filled(c + vec2(0., 1.), 25.5, p.shadow);
-            painter.circle_stroke(c, 25., Stroke::new(1., p.border));
+            painter.circle_stroke(c, 25., Stroke::new(1_f32, p.border));
         }
         widgets::avatar(painter, c, 25., tile.platform, fg, bg);
         let name = widgets::wrapped(
@@ -738,7 +769,16 @@ fn device_tile(ui: &mut Ui, tile: &Tile, selected: bool, width: f32) -> egui::Re
     }
     response
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(format!("{}\n{}", tile.name, tile.target.address.ip()))
+        .on_hover_text(if tile.target.id.is_empty() {
+            format!("{}\n{}", tile.name, tile.target.address.ip())
+        } else {
+            format!(
+                "{}\n{}\n指纹 {}",
+                tile.name,
+                tile.target.address.ip(),
+                fingerprint(&tile.target.id)
+            )
+        })
 }
 
 /// "Connect by address" tile at the end of the grid.
@@ -760,7 +800,7 @@ fn add_tile(ui: &mut Ui, width: f32) -> egui::Response {
         .collect();
     painter.extend(egui::Shape::dashed_line(
         &pts,
-        Stroke::new(1.3, if hovered { p.accent } else { p.border_strong }),
+        Stroke::new(1.3_f32, if hovered { p.accent } else { p.border_strong }),
         4.,
         3.,
     ));
@@ -790,7 +830,7 @@ fn picked_row(ui: &mut Ui, f: &Picked, divider: bool) -> bool {
         ui.painter().hline(
             rect.left() + 56.0..=rect.right(),
             rect.top(),
-            Stroke::new(1., p.separator),
+            Stroke::new(1_f32, p.separator),
         );
     }
     let tile = Rect::from_min_size(
