@@ -1,6 +1,6 @@
 [package]
 name = "lan-transfer"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "邻传 · 轻量局域网文件传输"
 
