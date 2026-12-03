@@ -1,4 +1,4 @@
-邻传 LAN Transfer 0.3.1
+邻传 LAN Transfer 0.3.2
 Mac 与 Windows 局域网文件互传
 
 一、打开程序

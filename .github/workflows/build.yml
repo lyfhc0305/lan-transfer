@@ -58,7 +58,7 @@ jobs:
     if: github.event_name != 'pull_request'
     permissions:
       contents: write
-    runs-on: macos-14
+    runs-on: macos-latest
     env:
       LLVM_MINGW: llvm-mingw-20260908-ucrt-macos-universal
     steps:

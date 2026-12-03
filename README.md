@@ -2,7 +2,7 @@
 
 Mac 菜单栏 / Windows 系统托盘中的局域网文件互传工具。
 
-当前版本 **0.3.1**。基于本项目轻量 Rust 核心开发，LocalSend 官方源码保留在 `localsend/` 作为参考；没有修改、重命名或重新打包 LocalSend。
+当前版本 **0.3.2**。基于本项目轻量 Rust 核心开发，LocalSend 官方源码保留在 `localsend/` 作为参考；没有修改、重命名或重新打包 LocalSend。
 
 ## 0.3 的变化
 
