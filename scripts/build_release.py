@@ -3,7 +3,7 @@
 import hashlib, os, plistlib, shutil, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-VERSION='0.3.2'
+VERSION='0.3.3'
 DIST=ROOT/'dist'
 TOOLCHAIN=ROOT/'.build-tools/llvm-mingw-20260908-ucrt-macos-universal/bin'
 TARGETS=['aarch64-apple-darwin','x86_64-apple-darwin','x86_64-pc-windows-gnullvm']
@@ -74,7 +74,7 @@ def build():
         plist={
             'CFBundleDevelopmentRegion':'zh_CN','CFBundleDisplayName':'邻传','CFBundleName':'邻传',
             'CFBundleExecutable':'lan-transfer','CFBundleIdentifier':'app.lantransfer.desktop',
-            'CFBundleShortVersionString':VERSION,'CFBundleVersion':'5','CFBundlePackageType':'APPL',
+            'CFBundleShortVersionString':VERSION,'CFBundleVersion':'6','CFBundlePackageType':'APPL',
             'CFBundleIconFile':'AppIcon','LSMinimumSystemVersion':'11.0','LSUIElement':True,
             'NSLocalNetworkUsageDescription':'邻传使用局域网发现附近电脑并在两台电脑之间传输文件。',
             'NSHighResolutionCapable':True,
