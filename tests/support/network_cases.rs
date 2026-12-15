@@ -401,6 +401,46 @@ fn receiver_cancel_stops_the_sender_and_removes_partial_files() {
     assert!(tree(&dest).is_empty(), "{:?}", tree(&dest));
 }
 
+/// Interrupt a real connection at a known byte boundary. Polling for progress
+/// and cancelling can lose the race with a fast loopback transfer.
+fn interrupt_batch(
+    sender: &Shared,
+    receiver: &Arc<Shared>,
+    small: &Path,
+    big: &Path,
+    offset: usize,
+) -> String {
+    let paths = [small.to_path_buf(), big.to_path_buf()];
+    let (sources, _) = scan(&paths, &AtomicBool::new(false)).unwrap();
+    let key = batch_key(&sources);
+    let (addr, h) = one_server(receiver.clone());
+    let stream = TcpStream::connect(addr).unwrap();
+    configure(&stream, Duration::from_secs(15)).unwrap();
+    let (mut ch, _) = wire::connect(stream, &sender.identity, &about(sender)).unwrap();
+    ch.send_json(&Offer::Files {
+        entries: sources.into_iter().map(|s| s.entry).collect(),
+        resume: key.clone(),
+    })
+    .unwrap();
+    let reply: Reply = ch.recv_json(4096).unwrap();
+    assert!(reply.accept && reply.resume.is_none());
+    let first = fs::read(small).unwrap();
+    ch.send(&first).unwrap();
+    ch.send(&Sha256::digest(&first)).unwrap();
+    let mut prefix = vec![0; offset];
+    File::open(big).unwrap().read_exact(&mut prefix).unwrap();
+    for chunk in prefix.chunks(CHUNK) {
+        ch.send(chunk).unwrap();
+    }
+    drop(ch);
+    assert!(!h.join().unwrap());
+    assert_eq!(receiver.transfers.lock().unwrap()[0].stage, Stage::Failed);
+    let state = resume::load(&key).expect("interrupted batch should retain progress");
+    assert_eq!(state.files_done, 1);
+    assert_eq!(fs::read(state.part.unwrap()).unwrap(), prefix);
+    key
+}
+
 #[test]
 fn a_batch_that_broke_off_continues_where_it_stopped() {
     let _env = super::test_env();
@@ -411,23 +451,7 @@ fn a_batch_that_broke_off_continues_where_it_stopped() {
     fs::write(&big, data(64 * 1024 * 1024)).unwrap();
     let sender = shared(dir.path());
     let receiver = trusting(&dest, &sender);
-    let (addr, h) = one_server(receiver.clone());
-    // The sender goes away in the middle of the big file.
-    let id = start(&sender, addr, files(&[&small, &big]));
-    wait_for(|| {
-        receiver
-            .transfers
-            .lock()
-            .unwrap()
-            .first()
-            .is_some_and(|t| t.done > 8 * 1024 * 1024)
-    });
-    sender
-        .transfer(id)
-        .unwrap()
-        .cancel
-        .store(true, Ordering::Relaxed);
-    assert!(!h.join().unwrap());
+    let batch = interrupt_batch(&sender, &receiver, &small, &big, 8 * 1024 * 1024);
     let first = receiver.transfers.lock().unwrap()[0].clone();
     assert_eq!(first.stage, Stage::Failed);
     assert!(first.detail.contains("已保留进度"), "{}", first.detail);
@@ -443,6 +467,7 @@ fn a_batch_that_broke_off_continues_where_it_stopped() {
     let t = send_now(&sender, addr, files(&[&small, &big]));
     assert_eq!(t.stage, Stage::Done, "{}", t.detail);
     assert!(h.join().unwrap());
+    assert!(resume::load(&batch).is_none());
     assert_eq!(tree(&dest), ["a.txt", "big.bin"]);
     assert_eq!(
         fs::read(dest.join("big.bin")).unwrap(),
@@ -1062,28 +1087,17 @@ fn a_changed_file_is_sent_again_instead_of_skipping_it() {
     fs::write(&big, data(300_000)).unwrap();
     let sender = shared(dir.path());
     let receiver = trusting(&dest, &sender);
-    let (addr, h) = one_server(receiver.clone());
-    let id = start(&sender, addr, files(&[&small, &big]));
-    wait_for(|| dest.join("a.txt").is_file());
-    sender
-        .transfer(id)
-        .unwrap()
-        .cancel
-        .store(true, Ordering::Relaxed);
-    assert!(!h.join().unwrap());
-    wait_for(|| {
-        receiver
-            .transfers
-            .lock()
-            .unwrap()
-            .first()
-            .is_some_and(|t| t.stage == Stage::Failed)
-    });
+    let key = interrupt_batch(&sender, &receiver, &small, &big, 4096);
+    assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"hello");
+
+    // Same length, different hash. Retry through the normal sender.
     fs::write(dest.join("a.txt"), b"HELLO").unwrap();
     let (addr, h) = one_server(receiver.clone());
     let t = send_now(&sender, addr, files(&[&small, &big]));
     assert_eq!(t.stage, Stage::Done, "{}", t.detail);
     assert!(h.join().unwrap());
+    assert!(resume::load(&key).is_none());
+    assert_eq!(tree(&dest), ["a.txt", "b.bin"]);
     assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"hello");
     assert_eq!(fs::read(dest.join("b.bin")).unwrap(), fs::read(&big).unwrap());
 }
